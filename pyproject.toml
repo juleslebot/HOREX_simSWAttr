@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "horex-simswattr"
+version = "0.1.0"
+description = "Workflow tools for HOREX synthetic surface-wave attributes."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+authors = [{ name = "Mantle8" }]
+dependencies = [
+  "matplotlib",
+  "numpy",
+  "scipy",
+]
+
+[project.optional-dependencies]
+io = ["numba", "obspy", "pandas", "pillow", "xarray"]
+surfacewaves = ["disba"]
+synthetics = ["pyprop8"]
+dev = ["pytest", "ruff", "jupyter"]
+all = [
+  "disba",
+  "jupyter",
+  "numba",
+  "obspy",
+  "pandas",
+  "pillow",
+  "pyprop8",
+  "xarray",
+]
+
+[project.scripts]
+horex = "horex_simswattr.workflow.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["horex_simswattr*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+horex_simswattr = ["**/*.cpt", "**/*.f", "**/*.c", "**/*.h", "**/*.so", "**/*.txt", "**/*.dat", "**/*.conf", "**/*.pyf", "**/*.sh"]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
