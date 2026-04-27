@@ -6,17 +6,7 @@ __pycache__/
 .idea/
 
 # Useless paths
-doc/
-EXAMPLES/
-m4/
-obj/
-OUTPUT_FILES/
-setup/
-src/
 test/
-tests/
-Users/
-utils/
 bin/
 cache/
 cache*/

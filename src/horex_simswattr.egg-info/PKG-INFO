@@ -1,0 +1,39 @@
+Metadata-Version: 2.4
+Name: horex-simswattr
+Version: 0.1.0
+Summary: Workflow tools for HOREX synthetic surface-wave attributes.
+Author: Mantle8
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: matplotlib
+Requires-Dist: numpy
+Requires-Dist: scipy
+Provides-Extra: io
+Requires-Dist: numba; extra == "io"
+Requires-Dist: obspy; extra == "io"
+Requires-Dist: pandas; extra == "io"
+Requires-Dist: pillow; extra == "io"
+Requires-Dist: xarray; extra == "io"
+Provides-Extra: surfacewaves
+Requires-Dist: disba; extra == "surfacewaves"
+Provides-Extra: synthetics
+Requires-Dist: pyprop8; extra == "synthetics"
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: ruff; extra == "dev"
+Requires-Dist: jupyter; extra == "dev"
+Provides-Extra: all
+Requires-Dist: disba; extra == "all"
+Requires-Dist: jupyter; extra == "all"
+Requires-Dist: numba; extra == "all"
+Requires-Dist: obspy; extra == "all"
+Requires-Dist: pandas; extra == "all"
+Requires-Dist: pillow; extra == "all"
+Requires-Dist: pyprop8; extra == "all"
+Requires-Dist: xarray; extra == "all"
+
+# HOREX simSWAttr
+
+HOREX simSWAttr is the Python workflow package extracted from the former SPECFEM2D-centered working tree.
+SPECFEM2D is now treated as a backend stored under `extern/specfem2d`; the reusable workflow code lives in
+`src/horex_simswattr`.

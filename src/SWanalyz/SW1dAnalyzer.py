@@ -1,0 +1,874 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+import glob
+import os
+import matplotlib.pyplot as plt
+
+import warnings
+import hashlib
+
+import numpy as np
+import xarray as xr
+from disba import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity
+
+try:
+    from disba._exception import DispersionError
+except Exception:  # pragma: no cover
+    class DispersionError(Exception):
+        pass
+
+"""
+Generated using chatGPT, asked for object oriented equivalent to swamp_trans_function.
+30-03-2026, Jules
+"""
+
+
+@dataclass(frozen=True)
+class LayeredModel:
+    """1-D layered model ready for DISBA."""
+
+    thickness_km: np.ndarray
+    vp_kms: np.ndarray
+    vs_kms: np.ndarray
+    rho_gcc: np.ndarray
+
+
+@dataclass(frozen=True)
+class ModalResult:
+    """Modal quantities for one wave type and one 1-D model."""
+
+    periods: np.ndarray
+    phase_velocity: np.ndarray
+    group_velocity: np.ndarray
+    integral: np.ndarray
+    surface_horizontal: Optional[np.ndarray] = None
+    surface_vertical: Optional[np.ndarray] = None
+    surface_transverse: Optional[np.ndarray] = None
+    ellipticity: Optional[np.ndarray] = None
+
+
+@dataclass(frozen=True)
+class ColumnTransferResult:
+    """Semi-analytical outputs for one column."""
+
+    periods: np.ndarray
+    rayleigh: ModalResult
+    love: ModalResult
+    transfer_rayleigh_vertical: np.ndarray
+    transfer_rayleigh_horizontal: np.ndarray
+    transfer_love: np.ndarray
+    site_term_rayleigh_vertical: np.ndarray
+    site_term_rayleigh_horizontal: np.ndarray
+    site_term_love: np.ndarray
+
+
+class Specfem2DSection:
+    """Regularized 2-D SPECFEM section represented as depth-referenced columns."""
+
+    def __init__(
+        self,
+        vp_mps: np.ndarray,
+        vs_mps: np.ndarray,
+        rho_kgm3: np.ndarray,
+        depth_m: np.ndarray,
+        surface_elevation_m: np.ndarray,
+        x_m: np.ndarray,
+    ):
+        self.vp_mps = np.asarray(vp_mps, float)
+        self.vs_mps = np.asarray(vs_mps, float)
+        self.rho_kgm3 = np.asarray(rho_kgm3, float)
+        self.depth_m = np.asarray(depth_m, float)
+        self.surface_elevation_m = np.asarray(surface_elevation_m, float)
+        self.x_m = np.asarray(x_m, float)
+
+        if self.vp_mps.shape != self.vs_mps.shape or self.vp_mps.shape != self.rho_kgm3.shape:
+            raise ValueError("vp, vs and rho cubes must have the same shape")
+        if self.vp_mps.ndim != 3:
+            raise ValueError("section cubes must be shaped (nx, ny, nz)")
+        if self.vp_mps.shape[1] != 1:
+            raise ValueError("this refactor targets 2-D SPECFEM sections with ny=1")
+        if self.vp_mps.shape[0] != self.x_m.size:
+            raise ValueError("x grid size does not match cube shape")
+        if self.vp_mps.shape[2] != self.depth_m.size:
+            raise ValueError("depth grid size does not match cube shape")
+
+    @classmethod
+    def from_specfem_proc_files(cls, filepaths: Sequence[str]) -> "Specfem2DSection":
+        """
+        Build a depth-referenced section from SPECFEM2D proc*_rho_vp_vs.dat files.
+
+        Expected columns are: x, z, rho, vp, vs.
+        """
+        mesh = cls._stack_proc_files(filepaths)
+        x = mesh[:, 0]
+        z = mesh[:, 1]
+        rho = mesh[:, 2]
+        vp = mesh[:, 3]
+        vs = mesh[:, 4]
+
+        x_grid = np.unique(x)
+        z_grid = np.unique(z)
+        nx = x_grid.size
+        nz = z_grid.size
+
+        vp_grid = np.full((nx, nz), np.nan, float)
+        vs_grid = np.full((nx, nz), np.nan, float)
+        rho_grid = np.full((nx, nz), np.nan, float)
+        z_grid_full = np.full((nx, nz), np.nan, float)
+
+        x_to_i = {value: i for i, value in enumerate(x_grid)}
+        z_to_k = {value: k for k, value in enumerate(z_grid)}
+
+        for xi, zi, rhoi, vpi, vsi in zip(x, z, rho, vp, vs):
+            i = x_to_i[xi]
+            k = z_to_k[zi]
+            vp_grid[i, k] = vpi
+            vs_grid[i, k] = vsi
+            rho_grid[i, k] = rhoi
+            z_grid_full[i, k] = zi
+
+        surface_elevation = np.nanmax(z_grid_full, axis=1)
+        depth = surface_elevation[:, None] - z_grid[None, :]
+        depth_vector = depth[0, :]
+
+        return cls(
+            vp_mps=vp_grid[:, None, :],
+            vs_mps=vs_grid[:, None, :],
+            rho_kgm3=rho_grid[:, None, :],
+            depth_m=depth_vector,
+            surface_elevation_m=surface_elevation,
+            x_m=x_grid,
+        )
+
+    @staticmethod
+    def _stack_proc_files(filepaths: Sequence[str]) -> np.ndarray:
+        files = sorted(filepaths)
+        if not files:
+            raise ValueError("No SPECFEM2D proc files provided")
+        arrays = [np.loadtxt(path) for path in files]
+        return arrays[0] if len(arrays) == 1 else np.vstack(arrays)
+
+    def build_layered_model(
+        self,
+        ix: int,
+        iy: int = 0,
+        *,
+        max_depth_km: Optional[float] = None,
+        vs_floor_kms: float = 0.0,
+        min_layers: int = 1,
+    ) -> LayeredModel:
+        """Extract one column and convert it to DISBA units."""
+        vp = np.asarray(self.vp_mps[ix, iy, :], float)
+        vs = np.asarray(self.vs_mps[ix, iy, :], float)
+        rho = np.asarray(self.rho_kgm3[ix, iy, :], float)
+        depth = np.asarray(self.depth_m, float)
+
+        mask = np.isfinite(vp) & np.isfinite(vs) & np.isfinite(rho) & np.isfinite(depth)
+        if not np.any(mask):
+            raise ValueError(f"Column ({ix}, {iy}) contains no finite samples")
+
+        vp = vp[mask]
+        vs = vs[mask]
+        rho = rho[mask]
+        depth = depth[mask]
+
+        if max_depth_km is not None and max_depth_km > 0.0:
+            keep = depth <= max_depth_km * 1000.0
+            if not np.any(keep):
+                raise ValueError("Column fully removed by max_depth_km truncation")
+            vp = vp[keep]
+            vs = vs[keep]
+            rho = rho[keep]
+            depth = depth[keep]
+
+        order = np.argsort(depth)
+        vp = vp[order]
+        vs = vs[order]
+        rho = rho[order]
+        depth = depth[order]
+
+        unique_depth = np.concatenate(([True], np.diff(depth) > 0.0))
+        vp = vp[unique_depth]
+        vs = vs[unique_depth]
+        rho = rho[unique_depth]
+        depth = depth[unique_depth]
+
+        if depth.size < min_layers:
+            raise ValueError("Column has too few layers after cleaning/truncation")
+
+        edges = np.empty(depth.size + 1, float)
+        edges[0] = 0.0
+        edges[1:-1] = 0.5 * (depth[:-1] + depth[1:])
+        edges[-1] = depth[-1] + (depth[-1] - depth[-2] if depth.size >= 2 else 1.0)
+
+        thickness_km = np.maximum(np.diff(edges), 1e-6) / 1000.0
+        vp_kms = np.where(vp > 100.0, vp / 1000.0, vp)
+        vs_kms = np.where(vs > 100.0, vs / 1000.0, vs)
+        if vs_floor_kms > 0.0:
+            vs_kms = np.maximum(vs_kms, vs_floor_kms)
+        rho_gcc = rho / 1000.0
+
+        return LayeredModel(thickness_km, vp_kms, vs_kms, rho_gcc)
+    
+    def _column_signature(self,ix, iy):
+            
+            # stack variables → robust signature
+            col = np.vstack([
+                self.vp_mps[ix, iy, :],
+                self.vs_mps[ix, iy, :],
+                self.rho_kgm3[ix, iy, :],
+                np.full(self.depth_m.size, self.surface_elevation_m[ix] if self.surface_elevation_m.ndim == 1 else self.surface_elevation_m[ix, iy])
+            ])
+
+            # round to avoid tiny FP noise
+            col = np.round(col, decimals=5)
+
+            return hashlib.md5(col.tobytes()).hexdigest()
+
+    def find_unique_columns(self,):
+        """
+        Identify unique vertical columns.
+
+        Returns
+        -------
+        unique_indices : list[(ix, iy)]
+            list of unique column indices
+        mapping : dict[(ix, iy) -> (ix_ref, iy_ref)]
+            maps each column to its representative unique column
+        """
+        nx, ny, nz = self.vp_mps.shape
+        signatures = {}
+        unique_indices = []
+        mapping = {}
+
+        for ix in range(nx):
+            for iy in range(ny):
+                sig = self._column_signature(ix, iy)
+
+                if sig not in signatures:
+                    signatures[sig] = (ix, iy)
+                    unique_indices.append((ix, iy))
+
+                mapping[(ix, iy)] = signatures[sig]
+
+        return unique_indices, mapping
+    
+    def apply_analyser(self, analyzer:SurfaceWave1DAnalyzer, run_name, ref_ix:int=0, ref_iy:int=0, oudir_format ='/Users/mantle8/run_specfem2d/{}/SWAMP/'):
+        model_ref = self.build_layered_model(ref_ix,ref_iy)
+        refR, refL = analyzer.compute_reference(model_ref)
+        unique_cols, mapping = self.find_unique_columns()
+        results_unique = {}
+        # Compute only unique ones
+        for (ix, iy) in unique_cols:
+            model = self.build_layered_model(ix,iy)
+            results_unique[(ix, iy)] = analyzer.analyze_column(model,reference_rayleigh=refR,reference_love=refL)
+
+        # Reconstruct full grid
+        results_full = {}
+        for key, ref_key in mapping.items():
+            results_full[key] = results_unique[ref_key]
+
+        # Save results
+        outdir = oudir_format.format(run_name)
+        if not os.path.exists(outdir):
+            os.makedirs(outdir)
+        path = []
+        for i,key in enumerate(results_full.keys()):
+            ix, iy = key[0], key[1]
+            p = analyzer.save_column_result(result=results_full[key], path=f'{outdir}/tf_ix{ix:04d}_iy{iy:04d}.npz')
+            path.append(p)
+
+
+        ds = self._columns_results2xr(path,analyzer, ref_ix, ref_iy, run_name, refR, refL)
+        # ds.to_netcdf(os.path.dirname(os.path.dirname(outdir))+'/1d_swamp.netcdf')
+        return ds
+
+    def _cube_npz_to_dataarray(self,key,columns):
+        nx, ny, nz = self.vp_mps.shape
+        data = np.array([columns[i][key] for i in range(nx)])
+        if len(data.shape) == 1:
+            coords = {'x':self.x_m}
+            dims = ('x')
+        elif len(data.shape) == 2:
+            coords = self.x_m, columns[0]['periods']
+            dims = ('x','f')
+        else: raise ValueError(f"Data should have either one (x) or two (x, f) dimension, not {len(data.shape)} dimensions.")
+        return xr.DataArray(data,coords,dims)
+    
+    @staticmethod
+    def _amplification(ds,ref_R,ref_L):
+        ampl_lov = (ds.I0_lov * ds.U_lov)**-.5 * ds.u0_t
+        ampl_ray_h = (ds.I0_ray * ds.U_ray)**-.5 * ds.u0_h
+        ampl_ray_v = (ds.I0_ray * ds.U_ray)**-.5 * ds.u0_v
+
+        ref_lov = (ref_L.integral * ref_L.group_velocity)**-.5 * ref_L.surface_transverse
+        ref_ray_h = (ref_R.integral * ref_R.group_velocity)**-.5 * ref_R.surface_horizontal
+        ref_ray_v = (ref_R.integral * ref_R.group_velocity)**-.5 * ref_R.surface_vertical
+
+        rel_ampl_lov = ampl_lov / ref_lov
+        ref_ampl_ray_h = ampl_ray_h / ref_ray_h
+        ref_ampl_ray_v = ampl_ray_v / ref_ray_v
+        return rel_ampl_lov,ref_ampl_ray_h,ref_ampl_ray_v
+    
+    def _columns_results2xr(self, path, analyzer, ref_ix, ref_iy, run_name, refR, refL):
+        ds = dict()
+        columns = dict()
+        for f in path:
+            ix = int(f.split('/')[-1].split('_')[1][2:])
+            columns[ix] = np.load(f)
+
+        for var in columns[0].files:
+            ds[var] = self._cube_npz_to_dataarray(var,columns)
+
+        attrs = {
+            "run_name":run_name,
+            # "backend":backend,
+            # "n_jobs":n_jobs,
+            # "raw_files":outdir,
+            "ref_ix":ref_ix,
+            "ref_iy":ref_iy,
+            "disba_vs_floor":analyzer.vs_floor_kms,
+            # "disba_max_depth_km":,
+            "disba_resample_dz":analyzer.resample_dz_km if analyzer.resample_dz_km else 'None',
+        }
+
+        ds = xr.Dataset(ds,attrs=attrs)
+
+        ampl_lov, ampl_ray_h, ampl_ray_v = self._amplification(ds,refR,refL)
+        ds["ampl_lov"] = xr.DataArray(ampl_lov,{'x':self.x_m,'f':ds.f},('x','f'))
+        ds["ampl_ray_h"] = xr.DataArray(ampl_ray_h,{'x':self.x_m,'f':ds.f},('x','f'))
+        ds["ampl_ray_v"] = xr.DataArray(ampl_ray_v,{'x':self.x_m,'f':ds.f},('x','f'))
+
+        # ds.to_netcdf(os.path.dirname(os.path.dirname(outdir))+'/1d_swamp.netcdf')
+        self.xr_results = ds
+        return ds
+    
+    def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
+        ds = self.xr_results
+        run_name = ds.attrs['run_name']
+        outfile = outfile_format.format(run_name)
+
+        fig = plt.figure(figsize=(14,20))
+        ax = fig.add_subplot(4,2,1)
+        cm = ax.pcolormesh(ds.x,ds.f,ds.c_ray.data.T,cmap='plasma')
+        plt.gca().invert_yaxis()
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='C rayleigh (km/s)')
+        ax.set_ylabel('Periods (s)')
+        ax.set_xlabel('Horizontal coord (m)')
+
+        ax = fig.add_subplot(4,2,2)
+        cm = ax.pcolormesh(ds.x,ds.f,ds.c_lov.data.T,cmap='plasma')
+        plt.gca().invert_yaxis()
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='C Love (km/s)')
+        ax.set_ylabel('Periods (s)')
+        ax.set_xlabel('Horizontal coord (m)')
+
+        ax = fig.add_subplot(4,2,3)
+        cm = ax.pcolormesh(ds.x,ds.f,ds.U_ray.data.T,cmap='plasma')
+        plt.gca().invert_yaxis()
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='U rayleigh (km/s)')
+        ax.set_ylabel('Periods (s)')
+        ax.set_xlabel('Horizontal coord (m)')
+
+        ax = fig.add_subplot(4,2,4)
+        cm = ax.pcolormesh(ds.x,ds.f,ds.U_lov.data.T,cmap='plasma')
+        plt.gca().invert_yaxis()
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='U Love (km/s)')
+        ax.set_ylabel('Periods (s)')
+        ax.set_xlabel('Horizontal coord (m)')
+
+        ax = fig.add_subplot(4,2,5)
+        cm = ax.pcolormesh(ds.x,ds.f,ds.U_ray.data.T,cmap='plasma')
+        plt.gca().invert_yaxis()
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='U rayleigh (km/s)')
+        ax.set_ylabel('Periods (s)')
+        ax.set_xlabel('Horizontal coord (m)')
+
+        ax = fig.add_subplot(4,2,6)
+        cm = ax.pcolormesh(self.x_m,self.depth_m,self.rho_kgm3[:-1,0,:-1].T,cmap='cividis')
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='Density (kg/m3)')
+        ax.set_ylabel('Depth (m)')
+        ax.set_xlabel('Horizontal coord (m)')
+        ax.set_ylim(5E+1,6E+3)
+        plt.gca().invert_yaxis()
+
+        ax = fig.add_subplot(4,2,7)
+        cm = ax.pcolormesh(self.x_m,self.depth_m,self.vp_mps[:-1,0,:-1].T/1000,cmap='cividis')
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='Vp (km/s)')
+        ax.set_ylabel('Depth (m)')
+        ax.set_xlabel('Horizontal coord (m)')
+        ax.set_ylim(5E+1,6E+3)
+        plt.gca().invert_yaxis()
+
+        ax = fig.add_subplot(4,2,8)
+        cm = ax.pcolormesh(self.x_m,self.depth_m,self.vs_mps[:-1,0,:-1].T/1000,cmap='cividis')
+        ax.set_yscale('log')
+        fig.colorbar(cm, pad=0.1, label='Vs (km/s)')
+        ax.set_ylabel('Depth (m)')
+        ax.set_xlabel('Horizontal coord (m)')
+        ax.set_ylim(5E+1,6E+3)
+        plt.gca().invert_yaxis()
+
+        fig.savefig(outfile)
+
+    def plot_column(self,ix,output_format = '/Users/mantle8/run_specfem2d/{}/SWAMP/SWAmp_profiles'):
+        ds = self.xr_results
+        run_name = ds.attrs['run_name']
+        outfile = output_format.format(run_name)
+        fig = plt.figure(figsize=(12,12))
+        plt.subplots_adjust(hspace=.35)
+
+        color_lov = 'palegreen'
+        color_ray = 'darkgreen'
+        color_vp = 'lime'
+        color_vs = 'seagreen'
+        color_rho = 'lightseagreen'
+
+        ax = fig.add_subplot(2,3,1)
+        ax.semilogy(ds.ampl_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.ampl_ray_h[ix,:],ds.f,color=color_ray,ls='--',label='Ray H')
+        ax.semilogy(ds.ampl_ray_v[ix,:],ds.f,color=color_ray,ls='-',label='Ray V')
+        ax.set_xlim(.9,2)
+        plt.gca().invert_yaxis()
+        ax.set_ylabel('Periods [s]')
+        ax.set_xlabel('Amplification')
+        ax.grid(which='both')
+        ax.legend()
+
+        ax = fig.add_subplot(2,3,2)
+        ax.semilogy(ds.U_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.U_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        plt.gca().invert_yaxis()
+        ax.grid(which='both')
+        ax.set_xlabel('Group velocity [km/s]')
+        ax.legend()
+
+
+        ax = fig.add_subplot(2,3,3)
+        ax.semilogy(ds.c_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.c_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        plt.gca().invert_yaxis()
+        ax.grid(which='both')
+        ax.set_xlabel('Phase velocity [km/s]')
+        ax.legend()
+
+        ax = fig.add_subplot(2,3,4)
+        ax.semilogy(ds.ellip_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        plt.gca().invert_yaxis()
+        ax.grid(which='both')
+        ax.set_ylabel('Periods [s]')
+        ax.set_xlabel('Ellipticity')
+        ax.legend()
+
+        ax = fig.add_subplot(2,3,5)
+        ax.plot(self.vp_mps[ix,0,:]*1E-3,self.depth_m*1E-3,color=color_vp,ls='-',label='Vp')
+        ax.plot(self.vs_mps[ix,0,:]*1E-3,self.depth_m*1E-3,color=color_vs,ls='-',label='Vs')
+        ax.set_xlabel('Velocity [km/s]', color=color_vs)
+        ax.tick_params(axis='x', colors=color_vs)
+        ax.grid(which='both')
+        ax.set_ylabel('Depth [km]')
+
+        ax = ax.twiny()
+        ax.plot(self.rho_kgm3[ix,0,:]*1E-3,self.depth_m*1E-3,color=color_rho,ls='-')
+        plt.gca().invert_yaxis()
+        ax.set_xlabel('Density [kg/m3]', color=color_rho)
+        ax.tick_params(axis='x', colors=color_rho)
+        ax.legend()
+        ax.set_xlim(0,4)
+
+        ax = fig.add_subplot(2,3,6)
+        ax.plot(self.vp_mps[0,0,:]*1E-3,self.depth_m*1E-3,color=color_vp,ls='--',label='Vp')
+        ax.plot(self.vs_mps[0,0,:]*1E-3,self.depth_m*1E-3,color=color_vs,ls='--',label='Vs')
+        ax.set_xlabel('Velocity [km/s]', color=color_vs)
+        ax.tick_params(axis='x', colors=color_vs)
+        ax.grid(which='both')
+        ax.set_ylabel('Depth [km]')
+
+        ax = ax.twiny()
+        ax.plot(self.rho_kgm3[0,0,:]*1E-3,self.depth_m*1E-3,color=color_rho,ls='--')
+        plt.gca().invert_yaxis()
+        ax.set_xlabel('Density [kg/m3]', color=color_rho)
+        ax.tick_params(axis='x', colors=color_rho)
+        ax.legend()
+        ax.set_xlim(0,4)
+
+        fig.savefig(outfile+'.png',dpi=500)
+        fig.savefig(outfile+'.pdf',dpi=500)
+
+    def plot_sensitivity_period(self,period,ix,output_format = '/Users/mantle8/run_specfem2d/{}/SWAMP/'):
+        ds = self.xr_results
+        run_name = ds.attrs['run_name']
+        outfile = f"{output_format.format(run_name)}_sens_T{period:g}_ix{ix:04d}"
+        fig = plt.figure(figsize=(12,12))
+        plt.subplots_adjust(hspace=.35)
+        model = self.build_layered_model(ix)
+        depth_km = np.cumsum(model.thickness_km) - 0.5 * model.thickness_km
+        thk = np.asarray(model.thickness_km, float)
+        vp = np.asarray(model.vp_kms, float)
+        vs = np.asarray(model.vs_kms, float)
+        rho = np.asarray(model.rho_gcc, float)
+
+        phase = PhaseSensitivity(thk, vp, vs, rho)
+        group = GroupSensitivity(thk, vp, vs, rho)
+        ellipticity = EllipticitySensitivity(thk, vp, vs, rho)
+
+        def _kernel(operator, wave, parameter):
+            try:
+                result = operator(period, mode=0, wave=wave, parameter=parameter)
+            except Exception:
+                try:
+                    result = operator(period, mode=0, parameter=parameter)
+                except Exception:
+                    return None
+            values = getattr(result, "kernel", None)
+            if values is None:
+                return None
+            values = np.asarray(values, float)
+            if values.size != depth_km.size:
+                return None
+            return values
+
+        def _plot_panel(position, operator, wave, title):
+            ax = fig.add_subplot(2, 3, position)
+            plotted = False
+            for parameter, color, label in (
+                ("velocity_p", "lime", "Vp"),
+                ("velocity_s", "seagreen", "Vs"),
+                ("density", "lightseagreen", "Rho"),
+            ):
+                kernel = _kernel(operator, wave, parameter)
+                if kernel is None or not np.any(np.isfinite(kernel)):
+                    continue
+                ax.plot(kernel, depth_km, color=color, label=label)
+                plotted = True
+            ax.set_title(title)
+            ax.set_xlabel("Sensitivity")
+            ax.set_ylabel("Depth [km]")
+            ax.grid(which='both')
+            ax.invert_yaxis()
+            if plotted:
+                ax.legend()
+            ax.set_ylim(5,0)
+            return ax
+
+        _plot_panel(1, phase, "rayleigh", f"Rayleigh Phase T={period:g}s")
+        _plot_panel(2, group, "rayleigh", f"Rayleigh Group T={period:g}s")
+        _plot_panel(3, ellipticity, "rayleigh", f"Rayleigh Ellipticity T={period:g}s")
+        _plot_panel(4, phase, "love", f"Love Phase T={period:g}s")
+        _plot_panel(5, group, "love", f"Love Group T={period:g}s")
+
+        ax = fig.add_subplot(2, 3, 6)
+        ax.plot(vp, depth_km, color='lime', ls='-', label='Vp')
+        ax.plot(vs, depth_km, color='seagreen', ls='-', label='Vs')
+        ax.set_xlabel('Velocity [km/s]', color='seagreen')
+        ax.tick_params(axis='x', colors='seagreen')
+        ax.grid(which='both')
+        ax.set_ylabel('Depth [km]')
+
+        ax_rho = ax.twiny()
+        ax_rho.plot(rho, depth_km, color='lightseagreen', ls='-')
+        ax_rho.set_xlabel('Density [g/cm3]', color='lightseagreen')
+        ax_rho.tick_params(axis='x', colors='lightseagreen')
+        ax_rho.set_xlim(left=0)
+        ax.invert_yaxis()
+        ax.legend()
+        ax.set_ylim(5,0)
+        ax_rho.set_xlim(1.5,3)
+
+        fig.savefig(outfile+'.png',dpi=500)
+        fig.savefig(outfile+'.pdf',dpi=500)
+
+
+class SurfaceWave1DAnalyzer:
+    """Compute 1-D semi-analytical Rayleigh and Love responses with DISBA."""
+
+    def __init__(
+        self,
+        periods: Sequence[float],
+        *,
+        vs_floor_kms: float = 0.0,
+        resample_dz_km: Optional[float] = None,
+        skip_love_if_no_guide: bool = True,
+    ):
+        self.periods = np.asarray(periods, float)
+        self.vs_floor_kms = vs_floor_kms
+        self.resample_dz_km = resample_dz_km
+        self.skip_love_if_no_guide = skip_love_if_no_guide
+
+    @classmethod
+    def from_frequency_range(
+        cls,
+        fmin: float,
+        fmax: float,
+        nfreq: int,
+        *,
+        log_spacing: bool = False,
+        vs_floor_kms: float = 0.0,
+        resample_dz_km: Optional[float] = None,
+        skip_love_if_no_guide: bool = True,
+    ) -> "SurfaceWave1DAnalyzer":
+        freq = np.logspace(np.log10(fmin), np.log10(fmax), nfreq) if log_spacing else np.linspace(fmin, fmax, nfreq)
+        return cls(1.0 / freq, vs_floor_kms=vs_floor_kms, resample_dz_km=resample_dz_km, skip_love_if_no_guide=skip_love_if_no_guide)
+
+    def analyze_column(
+        self,
+        model: LayeredModel,
+        *,
+        reference_rayleigh: ModalResult,
+        reference_love: ModalResult,
+    ) -> ColumnTransferResult:
+        rayleigh = self.compute_modal_response(model, wave="rayleigh")
+        love = self.compute_modal_response(model, wave="love")
+
+        tr_v = self.transfer_function(rayleigh, reference_rayleigh, component="vertical")
+        tr_h = self.transfer_function(rayleigh, reference_rayleigh, component="horizontal")
+        tl = self.transfer_function(love, reference_love, component="transverse")
+
+        srv = self.site_term(rayleigh, component="vertical")
+        srh = self.site_term(rayleigh, component="horizontal")
+        sl = self.site_term(love, component="transverse")
+
+
+        return ColumnTransferResult(
+            periods=self.periods,
+            rayleigh=rayleigh,
+            love=love,
+            transfer_rayleigh_vertical=tr_v,
+            transfer_rayleigh_horizontal=tr_h,
+            transfer_love=tl,
+            site_term_rayleigh_vertical=srv,
+            site_term_rayleigh_horizontal=srh,
+            site_term_love=sl,
+        )
+    
+    def sensibility_column(self,
+                           model: LayeredModel,):
+        thk = np.asarray(model.thickness_km, float)
+        vp = np.asarray(model.vp_kms, float)
+        vs = np.asarray(model.vs_kms, float)
+        rho = np.asarray(model.rho_gcc, float)
+
+        velocity_model = (thk,vp,vs,rho)
+        ps = PhaseSensitivity(*velocity_model)
+        gs = GroupSensitivity(*velocity_model)
+        es = EllipticitySensitivity(*velocity_model)
+
+        return gs,ps,es
+
+    def compute_reference(self, model: LayeredModel) -> Tuple[ModalResult, ModalResult]:
+        return self.compute_modal_response(model, wave="rayleigh"), self.compute_modal_response(model, wave="love")
+
+    def compute_modal_response(self, model: LayeredModel, *, wave: str, half_inf: bool = False) -> ModalResult:
+        thk = np.asarray(model.thickness_km, float)
+        vp = np.asarray(model.vp_kms, float)
+        vs = np.asarray(model.vs_kms, float)
+        rho = np.asarray(model.rho_gcc, float)
+        periods = self.periods
+
+        if half_inf:
+            # thk[-1] = np.inf
+            thk[-1] = 999999
+
+        if self.vs_floor_kms > 0.0:
+            vs = np.maximum(vs, self.vs_floor_kms)
+
+        if wave == "love" and self.skip_love_if_no_guide and not self.has_love_waveguide(vs):
+            warnings.warn('No Love wave guide detected, returning NaNs.')
+            return self._nan_modal_result(wave)
+
+        gd = GroupDispersion(thk, vp, vs, rho)
+        pd = PhaseDispersion(thk, vp, vs, rho)
+        ef = EigenFunction(thk, vp, vs, rho)
+        ell = Ellipticity(thk, vp, vs, rho) if wave == "rayleigh" else None
+
+        if self.resample_dz_km:
+            for operator in (gd, pd, ef):
+                operator.resample(self.resample_dz_km)
+            if ell is not None:
+                ell.resample(self.resample_dz_km)
+            thk = gd.thickness
+            rho = gd.density
+
+        try:
+            group_velocity = gd(periods, mode=0, wave=wave).velocity
+            phase_velocity = pd(periods, mode=0, wave=wave).velocity
+        except DispersionError:
+            if half_inf:
+                warnings.warn(f'Dispersion was not compute for {wave} waves in half inf model, returning NaNs.')
+                print(thk.shape)
+                print(thk)
+                print(vp.shape)
+                print(vp)
+                return self._nan_modal_result(wave)
+            else:
+                warnings.warn(f'Dispersion was not compute for {wave} waves, trying expanding to half infinite space.')
+                return self.compute_modal_response(model, wave=wave, half_inf=True)
+
+        integral = np.full(periods.size, np.nan, float)
+
+        if wave == "rayleigh":
+            surface_horizontal = np.full(periods.size, np.nan, float)
+            surface_vertical = np.full(periods.size, np.nan, float)
+            try:
+                ellipticity = ell(periods, mode=0).ellipticity if ell is not None else np.full(periods.size, np.nan, float)
+            except Exception:
+                warnings.warn(f'Ellipticity was not compute for {wave} waves, returning NaNs.')
+                ellipticity = np.full(periods.size, np.nan, float)
+
+            for i, period in enumerate(periods):
+                try:
+                    eigen = ef(period, mode=0, wave="rayleigh")
+                    rho_z = self._rho_at_depths(eigen.depth, thk, rho)
+                    integral[i] = self._integrate(rho_z * (eigen.ur ** 2 + eigen.uz ** 2), eigen.depth)
+                    surface_horizontal[i] = eigen.ur[0]
+                    surface_vertical[i] = eigen.uz[0]
+                except DispersionError:
+                    warnings.warn(f'Dispersion was not compute for {wave} waves, returning NaNs.')
+                    pass
+
+            return ModalResult(
+                periods=periods,
+                phase_velocity=phase_velocity,
+                group_velocity=group_velocity,
+                integral=integral,
+                surface_horizontal=surface_horizontal,
+                surface_vertical=surface_vertical,
+                ellipticity=ellipticity,
+            )
+
+        surface_transverse = np.full(periods.size, np.nan, float)
+        for i, period in enumerate(periods):
+            try:
+                eigen = ef(period, mode=0, wave="love")
+                rho_z = self._rho_at_depths(eigen.depth, thk, rho)
+                integral[i] = self._integrate(rho_z * eigen.uu ** 2, eigen.depth)
+                surface_transverse[i] = eigen.uu[0]
+            except DispersionError:
+                pass
+
+        return ModalResult(
+            periods=periods,
+            phase_velocity=phase_velocity,
+            group_velocity=group_velocity,
+            integral=integral,
+            surface_transverse=surface_transverse,
+        )
+
+    def transfer_function(self, site: ModalResult, reference: ModalResult, *, component: str) -> np.ndarray:
+        """Reference/site transfer function with physical normalization."""
+        site_amp = self._surface_component(site, component)
+        ref_amp = self._surface_component(reference, component)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tf = ref_amp / site_amp * np.sqrt(site.group_velocity * site.integral / (reference.group_velocity * reference.integral))
+        tf[~np.isfinite(tf)] = np.nan
+        return tf
+
+    def site_term(self, modal: ModalResult, *, component: str) -> np.ndarray:
+        amp = self._surface_component(modal, component)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            site_term = amp / np.sqrt(modal.integral)
+        site_term[~np.isfinite(site_term)] = np.nan
+        return site_term
+
+    @staticmethod
+    def has_love_waveguide(vs_kms: np.ndarray, frac_tol: float = 0.01) -> bool:
+        values = np.asarray(vs_kms, float)
+        values = values[np.isfinite(values)]
+        if values.size < 2:
+            return False
+        vmax = np.nanmax(values)
+        vmin = np.nanmin(values)
+        if vmax <= 0.0 or (vmax - vmin) / vmax < frac_tol:
+            return False
+        return np.nanmax(values[1:]) > values[0] * (1.0 + 0.5 * frac_tol)
+
+    def save_column_result(self, result: ColumnTransferResult, path: str | os.PathLike[str]) -> Path:
+        payload = {
+            "periods": result.periods,
+            "c_ray": result.rayleigh.phase_velocity,
+            "U_ray": result.rayleigh.group_velocity,
+            "I0_ray": result.rayleigh.integral,
+            "u0_h": result.rayleigh.surface_horizontal,
+            "u0_v": result.rayleigh.surface_vertical,
+            "ellip_ray": result.rayleigh.ellipticity,
+            "TR_vert": result.transfer_rayleigh_vertical,
+            "TR_horz": result.transfer_rayleigh_horizontal,
+            "S_ray_vert": result.site_term_rayleigh_vertical,
+            "S_ray_horz": result.site_term_rayleigh_horizontal,
+            "c_lov": result.love.phase_velocity,
+            "U_lov": result.love.group_velocity,
+            "I0_lov": result.love.integral,
+            "u0_t": result.love.surface_transverse,
+            "TL": result.transfer_love,
+            "S_love": result.site_term_love,
+        }
+        np.savez_compressed(path, **payload)
+        return path
+    
+    @staticmethod
+    def _surface_component(modal: ModalResult, component: str) -> np.ndarray:
+        if component == "vertical":
+            if modal.surface_vertical is None:
+                raise ValueError("Vertical component requested for a mode without vertical displacement")
+            return modal.surface_vertical
+        if component == "horizontal":
+            if modal.surface_horizontal is None:
+                raise ValueError("Horizontal component requested for a mode without horizontal displacement")
+            return modal.surface_horizontal
+        if component == "transverse":
+            if modal.surface_transverse is None:
+                raise ValueError("Transverse component requested for a mode without transverse displacement")
+            return modal.surface_transverse
+        raise ValueError(f"Unknown component: {component}")
+
+    @staticmethod
+    def _rho_at_depths(depth_km: np.ndarray, thickness_km: np.ndarray, rho_gcc: np.ndarray) -> np.ndarray:
+        cumulative = np.concatenate([[0.0], np.cumsum(thickness_km)])
+        idx = np.clip(np.searchsorted(cumulative, np.asarray(depth_km, float), side="right") - 1, 0, len(rho_gcc) - 1)
+        return np.asarray(rho_gcc, float)[idx]
+
+    @staticmethod
+    def _integrate(values: np.ndarray, depth: np.ndarray) -> float:
+        try:
+            return float(np.trapezoid(values, depth))
+        except AttributeError:  # pragma: no cover
+            return float(np.trapz(values, depth))
+
+    def _nan_modal_result(self, wave: str) -> ModalResult:
+        nan = np.full(self.periods.size, np.nan, float)
+        if wave == "rayleigh":
+            return ModalResult(
+                periods=self.periods,
+                phase_velocity=nan,
+                group_velocity=nan,
+                integral=nan,
+                surface_horizontal=nan,
+                surface_vertical=nan,
+                ellipticity=nan,
+            )
+        return ModalResult(
+            periods=self.periods,
+            phase_velocity=nan,
+            group_velocity=nan,
+            integral=nan,
+            surface_transverse=nan,
+        )
+
+
+__all__ = [
+    "ColumnTransferResult",
+    "LayeredModel",
+    "ModalResult",
+    "Specfem2DSection",
+    "SurfaceWave1DAnalyzer",
+]

@@ -1,0 +1,2 @@
+[console_scripts]
+horex = horex_simswattr.workflow.cli:main

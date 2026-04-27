@@ -1,0 +1,665 @@
+import os
+import matplotlib.pyplot as plt
+import glob
+import numpy as np
+import pandas as pd
+import re
+import obspy as obs
+from obspy.signal import cross_correlation as obscc
+from scipy.signal import periodogram
+from PIL import Image as PImage
+import fnmatch
+from scipy.interpolate import CubicSpline
+
+from aftan import pyaftan as aftan
+from SWAttriSynth.synthetic_trace import ftan_synth
+
+class stream_synth(obs.Stream):
+
+    # INTERNAL USE ROUTINES
+
+    def __init__(self, run_name=None, traces=None, component="*", base_dir="~/run_specfem2d"):
+        self.component = None
+        if traces:
+            super().__init__(traces=traces)
+            pass
+        elif run_name:
+            super().__init__()
+            self.component = component
+            pass
+        else: raise TypeError(f"stream_synth.__init__() expect one of the following keyword argument 'run_name' or 'traces'.")
+        self.RUN_NAME = run_name
+        self.base_dir = os.path.join(base_dir, run_name)
+        self.output_dir = os.path.join(self.base_dir, "OUTPUT_FILES")
+        self.data_dir = os.path.join(self.base_dir, "DATA")
+        self.sismo_paths = sorted(glob.glob(os.path.join(self.output_dir, f"*.{component}.semd")))
+        self.minimum_period_path = sorted(glob.glob(os.path.join(self.output_dir, f"*_res_minimum_period.vtk")))
+        self.source_time_path = os.path.join(self.output_dir, "plot_source_time_function.txt")
+        self.source_path = os.path.join(self.data_dir, "SOURCE")
+        self.param_path = os.path.join(self.data_dir, "Par_file")
+        self.station_path = os.path.join(self.output_dir, "output_list_stations.txt")
+        self.imgs_path = sorted(glob.glob(os.path.join(self.output_dir, "forward_image*.jpg")))
+        self.log_mesh_path = os.path.join(self.output_dir, "xmeshfem2D.log")
+        self.log_sem_path = os.path.join(self.output_dir, "xspecfem2D.log")
+        self.log = self._read_log_file()
+        self.params = self._read_parameter_file()
+        self.pos_sta = pd.read_csv(self.station_path, sep=r"\s+", names=("name", "network", "x", "z"))
+        self._init_source()
+        self._init_geometry()
+        self._init_interfaces()
+        self._init_data()
+        self._init_simulation_properties()
+        self.filter('lowpass',freq=self.simulation_frequency_validity)
+
+    def _parse_scalar(self, value):
+        value = value.split('#', 1)[0].strip()
+        if not value:
+            return None
+        low = value.lower()
+        if low in {'.true.', 'true'}:
+            return True
+        if low in {'.false.', 'false'}:
+            return False
+        numeric_value = value.replace('d', 'e').replace('D', 'E')
+        try:
+            number = float(numeric_value)
+        except ValueError:
+            return value
+        if number.is_integer():
+            return int(number)
+        return number
+
+    def _read_parameter_file(self):
+        params = {}
+        with open(self.param_path, 'r') as param:
+            for raw_line in param:
+                line = raw_line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                params[key.strip()] = self._parse_scalar(value)
+        return params
+
+    def _read_log_file(self):
+        sem_log = {}
+        with open(self.log_sem_path, 'r') as param:
+            for raw_line in param:
+                line = raw_line.strip()
+                if not line or not line.startswith('*** ') or (('=' not in line) and (':' not in line)):
+                    continue
+                if ':' in line: key, value = line.split(':', 1) 
+                elif '=' in line:  key, value = line.split('=', 1) 
+                sem_log[key[3:].strip()] = value
+        return sem_log
+    
+    def _read_materials(self):
+        materials = []
+        nbmodels = int(self.params.get('nbmodels', 0) or 0)
+        in_material_block = False
+        with open(self.param_path, 'r') as param:
+            for raw_line in param:
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                if line.startswith('nbmodels'):
+                    in_material_block = True
+                    continue
+                if in_material_block and line.startswith('interfacesfile'):
+                    break
+                if not in_material_block:
+                    continue
+                parts = line.split()
+                if len(parts) >= 5 and parts[0].lstrip('-').isdigit():
+                    try:
+                        material = {
+                            'id': int(parts[0]),
+                            'type': int(parts[1]),
+                            'rho': float(parts[2]),
+                            'vp': float(parts[3]),
+                            'vs': float(parts[4]),
+                        }
+                    except ValueError:
+                        continue
+                    materials.append(material)
+                    if len(materials) >= nbmodels:
+                        break
+        return materials
+
+    def _init_source(self):
+        source_data = np.loadtxt(self.source_time_path)
+        self.source_t = source_data[:, 0]
+        self.source_h = source_data[:, 1]
+        self.source_z = source_data[:, 2]
+        self.fs_source = 1 / np.mean(np.diff(self.source_t))
+
+        self.source_params = {}
+        with open(self.source_path, 'r') as source:
+            for raw_line in source:
+                line = raw_line.strip()
+                if not line or line.startswith('#') or '=' not in line:
+                    continue
+                key, value = line.split('=', 1)
+                self.source_params[key.strip()] = self._parse_scalar(value)
+
+        self.xsource = float(self.source_params.get('xs', 0.0))
+        self.zsource = float(self.source_params.get('zs', 0.0))
+        self.source_f0 = self.source_params.get('f0')
+
+    def _init_geometry(self):
+        self.interface_filename = str(self.params.get('interfacesfile', '')).replace('./', '').strip()
+        self.interface_path = os.path.join(self.data_dir, self.interface_filename)
+        self.xmin = float(self.params.get('xmin', 0.0))
+        self.xmax = float(self.params.get('xmax', 0.0))
+        self.nx = int(self.params.get('nx', 0))
+        self.ngnod = int(self.params.get('NGNOD', 0) or 0)
+
+    def _init_interfaces(self):
+        numeric_rows = []
+        with open(self.interface_path, 'r') as interface:
+            for raw_line in interface:
+                line = raw_line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                values = [float(item.replace('d', 'e').replace('D', 'E')) for item in line.split()]
+                numeric_rows.append(values)
+
+        self.n_intrfc = int(numeric_rows[0][0])
+        row_index = 1
+        list_intrfc = []
+        for _ in range(self.n_intrfc):
+            npts = int(numeric_rows[row_index][0])
+            row_index += 1
+            coords = np.array(numeric_rows[row_index:row_index + npts], dtype=float)
+            row_index += npts
+            list_intrfc.append(coords)
+
+        self.layer_element_counts = [int(row[0]) for row in numeric_rows[row_index:]]
+        self.list_interface = list_intrfc
+        self.height = max(float(interface[:, 1].max()) for interface in list_intrfc)
+
+    def _station_distance_km(self, station_name):
+        sta = self.pos_sta.loc[self.pos_sta.name == station_name]
+        if sta.empty:
+            return np.nan
+        dx = float(sta.x.iloc[0]) - self.xsource
+        return dx / 1000.0
+
+    def _init_data(self):
+        for f in self.sismo_paths:
+            tr = np.loadtxt(f,dtype=np.float32)
+            times = tr[:, 0]
+            data = tr[:, 1]
+            fs = 1 / np.mean(np.diff(times))
+            info = os.path.basename(f).split('.')
+            dist = self._station_distance_km(info[1])
+            sac = {
+                'b': float(times[0]),
+                'e': float(times[-1]),
+                'dist': dist,
+            }
+            stats = {
+                'sampling_rate': fs,
+                'delta': 1 / fs,
+                'npts': len(data),
+                'network': info[0],
+                'location': 'None',
+                'station': info[1],
+                'channel': info[2],
+                'sac': sac,
+                'distance': dist*1E+3
+            }
+
+            tr = aftan.aftantrace(data=data, header=stats)
+            self.append(tr)
+
+    def _compute_min_element_size(self):
+        horizontal_size = (self.xmax - self.xmin) / self.nx if self.nx else np.nan
+        if not self.layer_element_counts or len(self.list_interface) < 2:
+            return horizontal_size
+
+        x_samples = np.linspace(self.xmin, self.xmax, 512)
+        vertical_sizes = []
+        for lower, upper, nz in zip(self.list_interface[:-1], self.list_interface[1:], self.layer_element_counts):
+            if not nz:
+                continue
+            lower_z = np.interp(x_samples, lower[:, 0], lower[:, 1])
+            upper_z = np.interp(x_samples, upper[:, 0], upper[:, 1])
+            thickness = np.min(upper_z - lower_z)
+            vertical_sizes.append(thickness / nz)
+        # candidates = [size for size in [horizontal_size, *vertical_sizes] if np.isfinite(size) and size > 0]
+        return min(min(vertical_sizes),horizontal_size)
+    
+    def _compute_max_element_size(self):
+        horizontal_size = (self.xmax - self.xmin) / self.nx if self.nx else np.nan
+        if not self.layer_element_counts or len(self.list_interface) < 2:
+            return horizontal_size
+
+        x_samples = np.linspace(self.xmin, self.xmax, 512)
+        vertical_sizes = []
+        for lower, upper, nz in zip(self.list_interface[:-1], self.list_interface[1:], self.layer_element_counts):
+            if not nz:
+                continue
+            lower_z = np.interp(x_samples, lower[:, 0], lower[:, 1])
+            upper_z = np.interp(x_samples, upper[:, 0], upper[:, 1])
+            thickness = np.min(upper_z - lower_z)
+            vertical_sizes.append(thickness / nz)
+        # candidates = [size for size in [horizontal_size, *vertical_sizes] if np.isfinite(size) and size > 0]
+        return max(max(vertical_sizes),horizontal_size)
+
+    def _init_simulation_properties(self):
+        materials = self._read_materials()
+        velocities = [velocity for material in materials for velocity in (material['vp'], material['vs']) if velocity > 0]
+        shear_velocities = [material['vs'] for material in materials if material['vs'] > 0]
+
+        self.simulation_dt = float(self.params.get('DT', np.nan))
+        self.simulation_nstep = int(self.params.get('NSTEP', 0) or 0)
+        self.simulation_nproc = int(self.params.get('NPROC', 0) or 0)
+        self.simulation_maxvelocity = max(velocities) if velocities else np.nan
+        self.simulation_min_s_velocity = min(shear_velocities) if shear_velocities else np.nan
+        self.simulation_min_element_size = self._compute_min_element_size()
+        self.min_grid_size = float(self.log['Max grid size'])
+        self.max_grid_size = float(self.log['Min grid size'])
+        self.simulation_frequency_validity = float(self.log['Maximum frequency resolved'].replace('Hz',''))
+        self.CFL = float(self.log['Max CFL stability condition of the time scheme based on P wave velocity (must be below about 0.50 or so)'])
+        self.simulation_duration = self.simulation_dt * self.simulation_nstep if self.simulation_nstep else np.nan
+        self.max_suggested_dt = float(self.log['Maximum suggested time step'])
+        if self.simulation_dt > self.max_suggested_dt: Warning('Simulation dt is bigger than suggested one seeing the simulation properties.')
+        self.max_suggested_source_freq = float(self.log['Maximum suggested (Ricker) source frequency'])
+
+    # EXTERNAL USE ROUTINES
+
+    def select(self, network=None, station=None, location=None, channel=None,
+               sampling_rate=None, npts=None, component=None, id=None,
+               inventory=None):
+        """
+        Copied from obspy, see obspy.core.Stream , or https://docs.obspy.org/_modules/obspy/core/stream.html#Stream.select for full doc
+
+        Added few lines to keep relevant information about simulation in the copy.
+        """
+        if inventory is None:
+            traces = self.traces
+        else:
+            trace_ids = []
+            start_dates = []
+            end_dates = []
+            for net in inventory.networks:
+                for sta in net.stations:
+                    for chan in sta.channels:
+                        _id = '.'.join((net.code, sta.code,
+                                        chan.location_code, chan.code))
+                        trace_ids.append(_id)
+                        start_dates.append(chan.start_date)
+                        end_dates.append(chan.end_date)
+            traces = []
+            for trace in self:
+                idx = 0
+                while True:
+                    try:
+                        idx = trace_ids.index(trace.id, idx)
+                        start_date = start_dates[idx]
+                        end_date = end_dates[idx]
+                        idx += 1
+                        if start_date is not None and\
+                                trace.stats.starttime < start_date:
+                            continue
+                        if end_date is not None and\
+                                trace.stats.endtime > end_date:
+                            continue
+                        traces.append(trace)
+                    except ValueError:
+                        break
+        traces_after_inventory_filter = traces
+
+        # make given component letter uppercase (if e.g. "z" is given)
+        if component is not None and channel is not None:
+            component = component.upper()
+            channel = channel.upper()
+            if (channel[-1:] not in "?*" and component not in "?*" and
+                    component != channel[-1:]):
+                msg = "Selection criteria for channel and component are " + \
+                      "mutually exclusive!"
+                raise ValueError(msg)
+
+        # For st.select(id=) without wildcards, use a quicker comparison mode:
+        quick_check = False
+        quick_check_possible = (id is not None
+                                and sampling_rate is None and npts is None
+                                and network is None and station is None
+                                and location is None and channel is None
+                                and component is None)
+        if quick_check_possible:
+            no_wildcards = not any(['?' in id or '*' in id or '[' in id])
+            if no_wildcards:
+                quick_check = True
+                [net, sta, loc, chan] = id.upper().split('.')
+
+        traces = []
+        for trace in traces_after_inventory_filter:
+            if quick_check:
+                if (trace.stats.network.upper() == net
+                        and trace.stats.station.upper() == sta
+                        and trace.stats.location.upper() == loc
+                        and trace.stats.channel.upper() == chan):
+                    traces.append(trace)
+                continue
+            # skip trace if any given criterion is not matched
+            if id and not fnmatch.fnmatch(trace.id.upper(), id.upper()):
+                continue
+            if network is not None:
+                if not fnmatch.fnmatch(trace.stats.network.upper(),
+                                       network.upper()):
+                    continue
+            if station is not None:
+                if not fnmatch.fnmatch(trace.stats.station.upper(),
+                                       station.upper()):
+                    continue
+            if location is not None:
+                if not fnmatch.fnmatch(trace.stats.location.upper(),
+                                       location.upper()):
+                    continue
+            if channel is not None:
+                if not fnmatch.fnmatch(trace.stats.channel.upper(),
+                                       channel.upper()):
+                    continue
+            if sampling_rate is not None:
+                if float(sampling_rate) != trace.stats.sampling_rate:
+                    continue
+            if npts is not None and int(npts) != trace.stats.npts:
+                continue
+            if component is not None:
+                if not fnmatch.fnmatch(trace.stats.component.upper(),
+                                       component.upper()):
+                    continue
+            traces.append(trace)
+        return self.__class__(traces=traces,run_name=self.RUN_NAME)
+
+
+    # PLOT ROUTINES
+
+    def plot_section_raw(self, scale=1, show_plot=True, save="~/run_specfem2d/{}/tmp_traces.jpg", ref_ind=None,ylim=None,xlim=None):
+        fig = plt.figure(figsize=(14, 6))
+        axs = []
+        axs.append(fig.add_subplot(1, 2, 1))
+        axs[-1].plot(self.source_t, self.source_z*scale, 'C1--', lw=.5, alpha=.5)
+        for i in range(len(self)):
+            irev = len(self) - i - 1
+            axs[-1].plot(self[i].times(), self[i].data*scale + self[i].stats.distance/1000, color='k', lw=.5)
+        if ref_ind is not None:
+            axs[-1].plot(self[ref_ind].times(), self[ref_ind].data*scale + self[ref_ind].stats.distance/1000, color='r')
+        axs[-1].set_xlabel('Time (s)')
+        axs[-1].set_ylabel('Offset (km)')
+        if isinstance(ylim, tuple):
+            plt.ylim(*ylim)
+        if isinstance(xlim, tuple):
+            plt.xlim(*xlim)
+        axs.append(fig.add_subplot(1, 2, 2))
+        f, pxx = periodogram(self.source_z, self.fs_source)
+        axs[-1].loglog(f, pxx)
+        axs[-1].set_xlabel('Frequency (Hz)')
+        axs[-1].set_ylabel('PSD')
+
+        if save:
+            fig.savefig(save.format(self.RUN_NAME))
+        if show_plot:
+            plt.show()
+        else:
+            return fig, axs
+
+    def plot_section_propagation(self, scale=1, normalise='stream', show_plot=True, save="~/run_specfem2d/{}/tmp_traces_vert.jpg",ref_ind=None,indimg=0):
+        fig, axs = plt.subplots(nrows=2, ncols=1, sharex=True, figsize=(12, 8))
+        ax = axs[0]
+        ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
+        maxAmpl = np.max([np.max(tr.data) for tr in self])
+        traces = [tr for tr in self]
+        if normalise=='stream':
+            coef = 1/np.max(maxAmpl)
+        elif normalise=='trace':
+            coef = 1
+            for i in range(len(traces)):  traces[i].data /= np.max(traces[i].data)
+        else: raise ValueError(f"normalise should be 'stream', 'trace'. Unrecognised normalise mode: {normalise}.")
+        coef *= scale
+        for trace in traces:
+            receiver_name = trace.stats.station
+            sta = self.pos_sta.loc[self.pos_sta.name == receiver_name]
+            if sta.empty:
+                continue
+            ax.plot(trace.data * coef + sta.x.iloc[0] * 1E-3, trace.times(), color='k', lw=.5)
+        
+        if ref_ind is not None:
+            receiver_name = traces[ref_ind].stats.station
+            sta = self.pos_sta.loc[self.pos_sta.name == receiver_name]
+            ax.plot(traces[ref_ind].data * coef + sta.x.iloc[0] * 1E-3, traces[ref_ind].times(), color='r', lw=.5)
+            
+        ax.invert_yaxis()
+        ax.set_xlabel('X [km]')
+        ax.set_ylabel('Time [s]')
+        valid_hz = self.simulation_frequency_validity
+        title_suffix = f"{valid_hz:.2f} Hz" if np.isfinite(valid_hz) else 'unknown frequency'
+        ax.set_title(f'Raw synthetic data\nSimulation valid up to: {title_suffix}')
+
+        ax = axs[1]
+        if self.imgs_path:
+            img = np.asarray(PImage.open(self.imgs_path[indimg]))
+            ax.imshow(img, extent=(self.xmin / 1000, self.xmax / 1000, 0, self.height*1.05 / 1000), aspect='auto')
+            ax.set_ylim(self.height / 1000 - 5, self.height / 1000)
+        ax.set_ylabel('Z [km]')
+        if save:
+            fig.savefig(save.format(self.RUN_NAME))
+        if show_plot:
+            plt.show()
+        else:
+            return fig, axs
+        
+    def plot_section_multiple_frqband(self,freq_min=1,freq_max=15,delta_freq=5,channel=None,**kwargs):
+        tmp = obs.Stream()
+        if self.component and not channel:
+            channel = self.component
+        elif not channel:
+            channel = 'FXZ'
+        freqs = np.arange(freq_max,freq_min,-delta_freq)
+        for fmax,fmin in zip(freqs[:-1],freqs[1:]):
+            ttmp = self.copy().select(channel=channel).filter(type='bandpass',freqmin=fmin,freqmax=fmax)
+            for t in ttmp:
+                t.stats.network = f'fmin: {fmin:.3f}- fmax: {fmax:.3f}'
+            tmp += ttmp
+        tmp.plot(type='section',color='network',**kwargs)
+        plt.show()
+
+    def plot_comp_w_pyprop(self,st_ref,ds,sect,N_wf=10,tmin=0,tmax=20,freqmin=2,freqmax=10,indimg=5,ref_ind=10,scale=1,
+                           xmin=-45,xmax=-20,zmin=25,zmax=31, z_annot=(27,30),x_annot=-34,
+                           save="/Users/mantle8/run_specfem2d/{}/comp_pyprop_specfem.jpg", show_plot=True, **kwargs):
+        fig = plt.figure(figsize=(12, 8))
+        axs = list()
+        axs.append(fig.add_subplot(2,2,1))
+        axs.append(fig.add_subplot(2,2,3,sharex=axs[0]))
+        axs.append(fig.add_subplot(3,2,2))
+        axs.append(fig.add_subplot(3,2,4,sharex=axs[2]))
+        axs.append(fig.add_subplot(3,2,6))
+
+        ax = axs[0]
+        img = np.asarray(PImage.open(self.imgs_path[indimg]))
+        ax.imshow(img, extent=(self.xmin / 1000, self.xmax / 1000, 0, self.height*1.05 / 1000), aspect='auto')
+        time_frame = self.simulation_dt * indimg
+        ax.annotate(f'{time_frame:.02f}s',(-22,30.5))
+
+        model_ref = sect.build_layered_model(0,0)
+        ax.annotate(f'rho: {np.unique(model_ref.rho_gcc)[0]*1000} kg/m3\nvp: {np.unique(model_ref.vp_kms)[0]} km/s\nvs: {np.unique(model_ref.vs_kms)[0]} km/s',(x_annot,z_annot[1]),color='k')
+        ax.annotate(f'rho: {np.unique(model_ref.rho_gcc)[1]*1000} kg/m3\nvp: {np.unique(model_ref.vp_kms)[1]} km/s\nvs: {np.unique(model_ref.vs_kms)[1]} km/s',(x_annot,z_annot[0]),color='w')
+  
+        #   Vp, Vs, rho of the layers
+
+        ax.set_ylabel('Z [km]')
+        ax.scatter(self.pos_sta['x'].values/1000,self.pos_sta['z'].values/1000,zorder=100,marker='^',s=250,c='g')
+        ax.scatter(self.pos_sta['x'][ref_ind]/1000,self.pos_sta['z'][ref_ind]/1000,zorder=100,marker='^',s=250,c='r')
+        ax.scatter(self.xsource/1000,self.zsource/1000,zorder=100,marker='*',s=250,c='r')
+        ax.set_xlim(xmin,xmax)
+        ax.set_ylim(zmin,zmax)
+
+        ax = axs[1]
+        ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
+        traces = [tr.copy().filter(type='bandpass',freqmin=freqmin,freqmax=freqmax) for tr in self]
+        for i in range(len(traces)):  traces[i].data /= np.max(traces[i].data)
+        for trace in traces:
+            receiver_name = trace.stats.station
+            sta = self.pos_sta.loc[self.pos_sta.name == receiver_name]
+            if sta.empty:
+                continue
+            ax.plot(trace.data * scale + sta.x.iloc[0] * 1E-3, trace.times(), color='k', lw=.25)
+        
+        if ref_ind is not None:
+            receiver_name = traces[ref_ind].stats.station
+            sta = self.pos_sta.loc[self.pos_sta.name == receiver_name]
+            ax.plot(traces[ref_ind].data * scale + sta.x.iloc[0] * 1E-3, traces[ref_ind].times(), color='r', lw=.5)
+            
+        ax.invert_yaxis()
+        ax.set_xlabel('X [km]')
+        ax.set_ylabel('Time [s]')
+        # valid_hz = self.simulation_frequency_validity
+        # title_suffix = f"{valid_hz:.2f} Hz" if np.isfinite(valid_hz) else 'unknown frequency'
+        # ax.set_title(f'Raw synthetic data\nSimulation valid up to: {title_suffix}')
+
+        for i in range(N_wf):
+            tr = self[i].copy().resample(st_ref[0].stats.sampling_rate).slice(starttime=self[i].stats.starttime+tmin,endtime=self[i].stats.starttime+tmax).filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
+            name = tr.stats.station
+            tr_pp = st_ref.select(station=name)[0].slice(starttime=self[i].stats.starttime+tmin,endtime=self[i].stats.starttime+tmax).copy().filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
+            data_ref = tr_pp.data / np.max(np.abs((tr_pp.data)))
+            data = tr.data/np.max(np.abs((tr.data)))
+            cc = obscc.correlate(tr,tr_pp,shift=round(2*tr.stats.sampling_rate))
+            shift, value = obscc.xcorr_max(cc)
+            ax.plot(data_ref+tr_pp.stats.distance+self.xsource/1000,tr_pp.times()-shift,'k--',lw=.25)
+            # rms = np.sqrt(((data - data_ref) ** 2).mean())
+            # cor = np.sum(data_ref*data )
+            # norm = np.sqrt(np.sum(data_ref**2) + np.sum(data **2))
+            # corr = np.corrcoef(data_ref,data)[0,1]
+            ax.annotate(f'{value:.02f}',(tr_pp.stats.distance+self.xsource/1000,1),fontsize=7)
+        ax.set_ylim(tmin,tmax)
+
+        tr = self[ref_ind].copy()
+        ax = axs[3]
+        ax.set_xlim(tmin,tmax)
+
+        frq_vect = np.logspace(np.log10(freqmin),np.log10(freqmax),75)
+        tr = ftan_synth(tr,decim=1,sec_pad_before=0, sec_pad_after=0)
+        tr.compute_ftan(frq_vect,multipro=None)
+
+        pc = ax.pcolormesh(tr.t, tr.frequency_bands, tr.ftan_envelope, shading='auto', cmap='cividis')
+        # fig.colorbar(pc,label='Envelope amplitude',ax=ax)
+        ax.set_xlabel('Time [s]')
+        ax.set_ylabel('Frequency [Hz]')
+        # ax.set_yscale('log')
+
+        ax = axs[4]
+        tr = self[ref_ind].copy()#.filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
+        tr.data = tr.data.astype(np.float32)
+
+        tr.aftan(
+            pmf = True,
+            piover4 = 0,
+            vmin = 2.15,
+            vmax= 3,
+            tmin = .05,
+            tmax= 1.4,
+            tresh= 15.0, # This controls jump detection sensitivity. If the curve is zig-zagging, lowering it slightly can help; if it overreacts, increasing it can help.
+            ffact=1.7, # This changes filter sharpness. If two ridges are close, increasing it a little can separate them better, but this is a second-order adjustment.
+            fmatch=3.0,
+            nfin=28,
+            npoints=100, 
+            # tmin= 1/freqmin,
+            # tmax = 1/freqmax,
+            predV= np.vstack((ds.c_ray.sel(x=0).f.values,ds.c_ray.sel(x=0).values)).T,
+            **kwargs)
+        
+        tr_r = st_ref[ref_ind].copy()#.filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
+        tr_r = aftan.aftantrace(data=tr_r.data, header=tr_r.stats)
+        
+        tr_r.data = tr_r.data.astype(np.float32)
+
+        tr_r.aftan(
+            pmf = True,
+             vmin = 2.15,
+            vmax= 3,
+            tmin = .05,
+            tmax= 1.4,
+            tresh= 15.0, # This controls jump detection sensitivity. If the curve is zig-zagging, lowering it slightly can help; if it overreacts, increasing it can help.
+            ffact=1.7, # This changes filter sharpness. If two ridges are close, increasing it a little can separate them better, but this is a second-order adjustment.
+            fmatch=3.0,
+            nfin=28,
+            npoints=100, 
+            predV= np.vstack((ds.c_ray.sel(x=0).f.values,ds.c_ray.sel(x=0).values)).T,
+            piover4 = 0.0,) #3
+     
+        fp = tr.ftanparam
+        fp_r = tr_r.ftanparam
+
+        ax.plot(
+            fp.arr2_2[1, :fp.nfout2_2],fp.arr2_2[2, :fp.nfout2_2],
+            '+b', ms=6,mew=1.5,label='U specfem',)
+        ax.plot(
+            fp.arr2_2[1, :fp.nfout2_2],fp.arr2_2[3, :fp.nfout2_2],
+            '+r', ms=6,mew=1.5,label='c specfem',)
+        ax.scatter(
+            fp_r.arr2_2[1, :fp_r.nfout2_2],fp_r.arr2_2[2, :fp_r.nfout2_2],
+            ec='b', s=6,label='U pyprop',marker='o',fc='none')
+        ax.scatter(
+            fp_r.arr2_2[1, :fp_r.nfout2_2],fp_r.arr2_2[3, :fp_r.nfout2_2],
+            ec='r', s=6,label='c pyprop',marker='o',fc='none')
+
+        ax.plot(ds.U_ray.sel(x=0).f,ds.U_ray.sel(x=0).values,'b-')
+        ax.plot(ds.c_ray.sel(x=0).f,ds.c_ray.sel(x=0).values,'r-')
+
+
+        ax.legend(loc=7)
+        ax.set_ylim(1,3)
+        ax.set_xlim(0,0.8)
+        ax.set_xlabel('Period (s)')
+        ax.set_ylabel('Velocity (km/s)')
+
+        ax = ax.twinx()
+
+        f, pxx = periodogram(self.source_z, self.fs_source)
+        source_time_func = CubicSpline(2*np.pi*f, pxx)
+
+        ax.plot(
+            fp.arr2_2[1, :fp.nfout2_2],fp.arr2_2[4, :fp.nfout2_2],
+            '^g', ms=6,mew=1.5,label='Amplitude',)
+        ax.scatter(
+            fp_r.arr2_2[1, :fp.nfout2_2],fp.arr2_2[4, :fp.nfout2_2],
+            marker='^',ec='g',fc='none', s=25,label='Amplitude pyprop',)
+        source_db = 10*np.log10(source_time_func(2*np.pi*ds.c_ray.sel(x=0).f))
+        site_db = ds.S_ray_vert.sel(x=0).values
+        ax.plot(ds.c_ray.sel(x=0).f,-1*(source_db+site_db),'g-')
+        ax.vlines([1/freqmin,1/freqmax],ymin=ax.get_ylim()[0],ymax=ax.get_ylim()[1],colors='k')
+        # ax.plot(ds.c_ray.sel(x=0).f,100*site_db,'g-.',label='Site term for Vert Ray')
+        ax.set_ylabel('Amplitude (dB)',color='g')
+
+        ax = axs[2]
+        cc = obscc.correlate(tr,tr_pp,shift=round(2*tr.stats.sampling_rate))
+        shift, value = obscc.xcorr_max(cc)
+        tr_pp.times()-shift
+        # tr_mpf =
+        ax.plot(tr.times(),tr.data,'k-',lw=.5)
+        ax.set_ylim(-np.abs(tr.data).max()*1.01,np.abs(tr.data).max()*1.01)
+
+        ax = ax.twinx()
+        ax.plot(tr_r.times()-shift,tr_r.data,'r-',lw=.25)
+        ax.set_ylim(-np.abs(tr_r.data).max()*1.01,np.abs(tr_r.data).max()*1.01)
+
+        if save:
+            fig.savefig(save.format(self.RUN_NAME))
+        if show_plot:
+            plt.show()
+        else:
+            return fig, axs
+
+if __name__ == '__main__':
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Create stream from specfem2d simulation.")
+    parser.add_argument("run name", type=str, help="Specfem2d run name, should be at the correct path")
+    parser.add_argument("outfile", type=str, help="Path to save the stream to")
+    # optional
+    # parser.add_argument("--threshold",default=10.0, type=float, help="Collect detections with detection score above this threshold, e.g. 10")
+
+    args = parser.parse_args()
+    st = stream_synth(run_name=args.run_name)
+    st.write(args.outfile)
