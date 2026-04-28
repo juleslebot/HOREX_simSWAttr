@@ -347,7 +347,7 @@ def _freq_time_analysis(tb, nfin, npts, nb, amp, ampo, phaArr, omegaArr, perArr,
             if i == npts - 1:
                 irmin[j-1]  = imin
                 break
-            if (amp[i-1, k] <= amp[i, k]) and (amp[i+1, k] <= amp[i, k]): # J'ai remplacé les stritement des ou egale, ca marche bcp mieux
+            if (amp[i-1, k] <= amp[i, k]) and (amp[i+1, k] <= amp[i, k]) and (tmpmin != amp[i, k]): # J'ai remplacé les stritement des ou egale, ca marche bcp mieux
                 dph, tm, ph, t  = _fmax(dt, i, amp[:,k], phaArr[:,k], omegaArr[k], piover4)
                 ipar[k, 0, j]   = (nb+i-2+t)*dt 
                 ipar[k, 1, j]   = 2.*np.pi*dt/dph

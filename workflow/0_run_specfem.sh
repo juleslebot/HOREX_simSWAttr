@@ -1,3 +1,6 @@
+INPUT: Run name, path to config, source, mesh, nb of cpu (, cpu or gpu?)
+OUTPUT: specfem2d output files
+
 # # ! ./configure --with-mpi FLAGS_CHECK="-O2 -Wall -Wno-do-subscript -Wno-conversion -Wno-maybe-uninitialized" MPI_INC=/opt/homebrew/Cellar/open-mpi/5.0.9/include
 # ! ./configure CC=icc FC=ifort MPIFC=mpif90 MPI_INC=/opt/homebrew/Cellar/open-mpi/5.0.9/include
 # # parallel version w/ CUDA support

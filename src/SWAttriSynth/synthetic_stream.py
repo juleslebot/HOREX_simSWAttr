@@ -29,7 +29,7 @@ class stream_synth(obs.Stream):
             pass
         else: raise TypeError(f"stream_synth.__init__() expect one of the following keyword argument 'run_name' or 'traces'.")
         self.RUN_NAME = run_name
-        self.base_dir = os.path.join(base_dir, run_name)
+        self.base_dir = os.path.expanduser(os.path.join(base_dir, run_name))
         self.output_dir = os.path.join(self.base_dir, "OUTPUT_FILES")
         self.data_dir = os.path.join(self.base_dir, "DATA")
         self.sismo_paths = sorted(glob.glob(os.path.join(self.output_dir, f"*.{component}.semd")))
@@ -376,7 +376,7 @@ class stream_synth(obs.Stream):
 
     # PLOT ROUTINES
 
-    def plot_section_raw(self, scale=1, show_plot=True, save="~/run_specfem2d/{}/tmp_traces.jpg", ref_ind=None,ylim=None,xlim=None):
+    def plot_section_raw(self, scale=1, show_plot=True, save=True, ref_ind=None,ylim=None,xlim=None):
         fig = plt.figure(figsize=(14, 6))
         axs = []
         axs.append(fig.add_subplot(1, 2, 1))
@@ -399,13 +399,13 @@ class stream_synth(obs.Stream):
         axs[-1].set_ylabel('PSD')
 
         if save:
-            fig.savefig(save.format(self.RUN_NAME))
+            fig.savefig(f"{self.base_dir}/tmp_traces.jpg")
         if show_plot:
             plt.show()
         else:
             return fig, axs
 
-    def plot_section_propagation(self, scale=1, normalise='stream', show_plot=True, save="~/run_specfem2d/{}/tmp_traces_vert.jpg",ref_ind=None,indimg=0):
+    def plot_section_propagation(self, scale=1, normalise='stream', show_plot=True, save=True,ref_ind=None,indimg=0):
         fig, axs = plt.subplots(nrows=2, ncols=1, sharex=True, figsize=(12, 8))
         ax = axs[0]
         ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
@@ -444,7 +444,7 @@ class stream_synth(obs.Stream):
             ax.set_ylim(self.height / 1000 - 5, self.height / 1000)
         ax.set_ylabel('Z [km]')
         if save:
-            fig.savefig(save.format(self.RUN_NAME))
+            fig.savefig(f"{self.base_dir}/tmp_traces_vert.jpg")
         if show_plot:
             plt.show()
         else:
@@ -467,7 +467,7 @@ class stream_synth(obs.Stream):
 
     def plot_comp_w_pyprop(self,st_ref,ds,sect,N_wf=10,tmin=0,tmax=20,freqmin=2,freqmax=10,indimg=5,ref_ind=10,scale=1,
                            xmin=-45,xmax=-20,zmin=25,zmax=31, z_annot=(27,30),x_annot=-34,
-                           save="/Users/mantle8/run_specfem2d/{}/comp_pyprop_specfem.jpg", show_plot=True, **kwargs):
+                           save=True, show_plot=True, **kwargs):
         fig = plt.figure(figsize=(12, 8))
         axs = list()
         axs.append(fig.add_subplot(2,2,1))
@@ -645,7 +645,7 @@ class stream_synth(obs.Stream):
         ax.set_ylim(-np.abs(tr_r.data).max()*1.01,np.abs(tr_r.data).max()*1.01)
 
         if save:
-            fig.savefig(save.format(self.RUN_NAME))
+            fig.savefig(f"{self.base_dir}/comp_pyprop_specfem.jpg")
         if show_plot:
             plt.show()
         else:
