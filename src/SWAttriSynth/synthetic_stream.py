@@ -49,7 +49,7 @@ class stream_synth(obs.Stream):
         self._init_interfaces()
         self._init_data()
         self._init_simulation_properties()
-        self.filter('lowpass',freq=self.simulation_frequency_validity)
+        self.filter('lowpass',freq=self.simulation_frequency_validity,zerophase=True)
 
     def _parse_scalar(self, value):
         value = value.split('#', 1)[0].strip()
