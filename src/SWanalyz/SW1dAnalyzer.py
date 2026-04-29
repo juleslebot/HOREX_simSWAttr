@@ -540,7 +540,7 @@ class Specfem2DSection:
             return values
 
         def _plot_panel(position, operator, wave, title):
-            ax = fig.add_subplot(2, 4, position)
+            ax = fig.add_subplot(3, 3, position)
             plotted = False
             for parameter, color, label in (
                 ("velocity_p", "lime", "Vp"),
@@ -550,7 +550,7 @@ class Specfem2DSection:
                 kernel = _kernel(operator, wave, parameter)
                 if kernel is None or not np.any(np.isfinite(kernel)):
                     continue
-                ax.plot(kernel, depth_km, color=color, label=label)
+                ax.plot(kernel/thk, depth_km, color=color, label=label)
                 plotted = True
             ax.set_title(title)
             ax.set_xlabel("Sensitivity")
@@ -568,7 +568,7 @@ class Specfem2DSection:
         _plot_panel(4, phase, "love", f"Love Phase T={period:g}s")
         _plot_panel(5, group, "love", f"Love Group T={period:g}s")
 
-        ax = fig.add_subplot(2, 4, 6)
+        ax = fig.add_subplot(3, 3, 6)
         for parameter, color, label in (
                 ("velocity_p", "lime", "Vp"),
                 ("velocity_s", "seagreen", "Vs"),
@@ -577,7 +577,7 @@ class Specfem2DSection:
             result = amplitude(period,mode=0,component=0,parameter=parameter)
             values = getattr(result, "kernel", None)
             values = np.asarray(values, float)
-            ax.plot(values, depth_km, color=color, label=label)
+            ax.plot(values/thk, depth_km, color=color, label=label)
 
         ax.set_title(f'Rayleigh Z Amplitude T={period:g}s')
         ax.set_xlabel("Sensitivity")
@@ -587,7 +587,7 @@ class Specfem2DSection:
         ax.legend()
         ax.set_ylim(5,0)
 
-        ax = fig.add_subplot(2, 4, 7)
+        ax = fig.add_subplot(3, 3, 7)
         for parameter, color, label in (
                 ("velocity_p", "lime", "Vp"),
                 ("velocity_s", "seagreen", "Vs"),
@@ -596,7 +596,7 @@ class Specfem2DSection:
             result = amplitude(period,mode=0,component=1,parameter=parameter)
             values = getattr(result, "kernel", None)
             values = np.asarray(values, float)
-            ax.plot(values, depth_km, color=color, label=label)
+            ax.plot(values/thk, depth_km, color=color, label=label)
 
         ax.set_title(f'Rayleigh H Amplitude T={period:g}s')
         ax.set_xlabel("Sensitivity")
@@ -606,7 +606,7 @@ class Specfem2DSection:
         ax.legend()
         ax.set_ylim(5,0)
 
-        ax = fig.add_subplot(2, 4, 9)
+        ax = fig.add_subplot(3, 3, 8)
         for parameter, color, label in (
                 ("velocity_p", "lime", "Vp"),
                 ("velocity_s", "seagreen", "Vs"),
@@ -615,7 +615,7 @@ class Specfem2DSection:
             result = amplitude(period,mode=0,component=2,parameter=parameter)
             values = getattr(result, "kernel", None)
             values = np.asarray(values, float)
-            ax.plot(values, depth_km, color=color, label=label)
+            ax.plot(values/thk, depth_km, color=color, label=label)
 
         ax.set_title(f'Love Amplitude T={period:g}s')
         ax.set_xlabel("Sensitivity")
@@ -625,26 +625,26 @@ class Specfem2DSection:
         ax.legend()
         ax.set_ylim(5,0)
 
-        # ax = fig.add_subplot(2, 4, 8)
-        # ax.plot(vp, depth_km, color='lime', ls='-', label='Vp')
-        # ax.plot(vs, depth_km, color='seagreen', ls='-', label='Vs')
-        # ax.set_xlabel('Velocity [km/s]', color='seagreen')
-        # ax.tick_params(axis='x', colors='seagreen')
-        # ax.grid(which='both')
-        # ax.set_ylabel('Depth [km]')
-        # ax.invert_yaxis()
-        # ax.legend()
-        # ax.set_ylim(5,0)
-        # ax_rho = ax.twiny()
-        # ax_rho.plot(rho, depth_km, color='lightseagreen', ls='-')
-        # ax_rho.set_xlabel('Density [g/cm3]', color='lightseagreen')
-        # ax_rho.tick_params(axis='x', colors='lightseagreen')
-        # ax_rho.set_xlim(left=0)
-        # ax.invert_yaxis()
-        # ax.legend()
-        # ax.set_ylim(5,0)
-        # ax.set_xlim(1.5,3)
-        # ax.grid(which='both')
+        ax = fig.add_subplot(3, 3, 9)
+        ax.plot(vp, depth_km, color='lime', ls='-', label='Vp')
+        ax.plot(vs, depth_km, color='seagreen', ls='-', label='Vs')
+        ax.set_xlabel('Velocity [km/s]', color='seagreen')
+        ax.tick_params(axis='x', colors='seagreen')
+        ax.grid(which='both')
+        ax.set_ylabel('Depth [km]')
+        ax.invert_yaxis()
+        ax.legend()
+        ax.set_ylim(5,0)
+        ax_rho = ax.twiny()
+        ax_rho.plot(rho, depth_km, color='lightseagreen', ls='-')
+        ax_rho.set_xlabel('Density [g/cm3]', color='lightseagreen')
+        ax_rho.tick_params(axis='x', colors='lightseagreen')
+        ax_rho.set_xlim(left=0)
+        ax.invert_yaxis()
+        ax.legend()
+        ax.set_ylim(5,0)
+        ax.set_xlim(1.5,3)
+        ax.grid(which='both')
 
 
         fig.savefig(outfile+'.png',dpi=500)

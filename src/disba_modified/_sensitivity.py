@@ -421,7 +421,7 @@ class AmplitudeSensitivity(BaseSensitivity):
                 self._dc,
             )[:, :2]
 
-            integrand = self._density * (eig[0,0] ** 2 + eig[0,1] ** 2)
+            integrand = self._density * (eig[0,0] ** 2 + eig[0,1] ** 2) * depth**2
             try: I0 = float(np.trapezoid(integrand, depth))
             except AttributeError: I0 = float(np.trapz(integrand, depth))
 
@@ -444,7 +444,7 @@ class AmplitudeSensitivity(BaseSensitivity):
                 self._dc,
             )[:, 0]
 
-            integrand = self._density * (eig[0,0] ** 2 + eig[0,1] ** 2)
+            integrand = self._density * eig[0] ** 2 * depth**2
             try: I0 = float(np.trapezoid(integrand, depth))
             except AttributeError: I0 = float(np.trapz(integrand, depth))
             
