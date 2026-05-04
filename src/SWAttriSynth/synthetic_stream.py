@@ -6,7 +6,7 @@ import pandas as pd
 import re
 import obspy as obs
 from obspy.signal import cross_correlation as obscc
-from scipy.signal import periodogram
+from scipy.signal import periodogram,hilbert
 from PIL import Image as PImage
 import fnmatch
 from scipy.interpolate import CubicSpline
@@ -145,6 +145,15 @@ class stream_synth(obs.Stream):
         self.zsource = float(self.source_params.get('zs', 0.0))
         self.source_f0 = self.source_params.get('f0')
 
+        if self.source_params['time_function_type']== 1:
+            self.source_func_spectrum = lambda w: w**2/2/np.pi**(2.5)/self.source_f0**3 * np.exp(-w**2/4/np.pi**2/self.source_f0**2)
+            ind0 = np.argmin(np.abs(self.source_t))
+            sourceZ = np.concatenate((self.source_z[ind0:],self.source_z[:ind0]))
+            self.source_fftz = np.fft.fftshift(np.fft.fft(sourceZ))
+            self.source_fftfrq = np.fft.fftshift(np.fft.fftfreq(len(self.source_fftz),1/self.fs_source))
+            ratio = np.abs(self.source_fftz/self.source_func_spectrum(2*np.pi*self.source_fftfrq))[self.source_fftfrq==self.source_fftfrq[np.argmin(np.abs(self.source_fftfrq-self.source_f0))]][0]
+            self.source_func_spectrum = lambda w: ratio * w**2/2/np.pi**(2.5)/self.source_f0**3 * np.exp(-w**2/4/np.pi**2/self.source_f0**2)
+
     def _init_geometry(self):
         self.interface_filename = str(self.params.get('interfacesfile', '')).replace('./', '').strip()
         self.interface_path = os.path.join(self.data_dir, self.interface_filename)
@@ -266,7 +275,66 @@ class stream_synth(obs.Stream):
         if self.simulation_dt > self.max_suggested_dt: Warning('Simulation dt is bigger than suggested one seeing the simulation properties.')
         self.max_suggested_source_freq = float(self.log['Maximum suggested (Ricker) source frequency'])
 
+    def _make_aftan(self,ind,**kwargs):
+        tr = self[ind]
+        tr.data = tr.data.astype(np.float32)
+        if tr.stats.channel == 'CXZ': piover4=2
+        else : piover4=0
+
+        tr.aftan(
+            pmf = True,
+            piover4 = piover4,
+            **kwargs)
+        
+        return tr.ftanparam
+        
+
     # EXTERNAL USE ROUTINES
+
+    def compute_ellipt_alternative(self,ind_trX,ind_trZ,t_start,t_end):
+        tr_Z = self[ind_trZ]
+        tr_H = self[ind_trX]
+        f_lp = 20
+        f_hp = .01
+        raw_Z = tr_Z.copy().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True)
+        raw_H = tr_H.copy().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True)
+        pmf_Z = raw_Z.get_pmf_waveform().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True).slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
+        pmf_H = raw_H.get_pmf_waveform().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True).slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
+        # Be caution: slicing the raw traces before applying ".get_pmf_waveform fucks" everythings up
+        raw_Z = raw_Z.slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
+        raw_H = raw_H.slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
+        t_raw = raw_Z.times()
+        t_pmf = pmf_Z.times()
+
+        H_hat = hilbert(pmf_H.data)
+        Z_hat = hilbert(pmf_Z.data)
+        HoverV_hilb = H_hat/Z_hat
+        # As in https://doi.org/10.1002/2015JB012459 (Li, G., et al. (2016))
+
+        H_tilde = np.fft.fftshift(np.fft.fft(pmf_H.data))
+        Z_tilde = np.fft.fftshift(np.fft.fft(pmf_Z.data))
+        f = np.fft.fftshift(np.fft.fftfreq(len(H_tilde),1/pmf_H.stats.sampling_rate))
+        HoverV_fft = H_tilde/Z_tilde
+        
+        return t_raw, raw_H, raw_Z, t_pmf, pmf_H, pmf_Z, H_hat, Z_hat, HoverV_hilb, f, H_tilde, Z_tilde, HoverV_fft
+
+    def compute_SW_attrs(self,ind_trX,ind_trZ,ds,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
+        predV = np.vstack((ds.c_ray.sel(x=0).f.values,ds.c_ray.sel(x=0).values)).T
+        fpX = self._make_aftan(ind_trX,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
+        fpZ = self._make_aftan(ind_trZ,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
+      
+        perX = fpX.arr2_2[1, :fpX.nfout2_2]
+        cX = fpX.arr2_2[3, :fpX.nfout2_2]
+        UX = fpX.arr2_2[2, :fpX.nfout2_2]
+        AX = fpX.arr2_2[7, :fpX.nfout2_2]
+
+        perZ = fpZ.arr2_2[1, :fpZ.nfout2_2]
+        cZ = fpZ.arr2_2[3, :fpZ.nfout2_2]
+        UZ = fpZ.arr2_2[2, :fpZ.nfout2_2]
+        AZ = fpZ.arr2_2[7, :fpZ.nfout2_2]
+        
+        e = AX/AZ
+        return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
 
     def select(self, network=None, station=None, location=None, channel=None,
                sampling_rate=None, npts=None, component=None, id=None,
@@ -410,7 +478,7 @@ class stream_synth(obs.Stream):
         ax = axs[0]
         ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
         maxAmpl = np.max([np.max(tr.data) for tr in self])
-        traces = [tr for tr in self]
+        traces = [tr.copy() for tr in self]
         if normalise=='stream':
             coef = 1/np.max(maxAmpl)
         elif normalise=='trace':
@@ -650,6 +718,140 @@ class stream_synth(obs.Stream):
             plt.show()
         else:
             return fig, axs
+        
+    def plot_attrs(self,indX,indZ,ds):
+        fig, ax = plt.subplots(figsize=(8,4))
+        fig.subplots_adjust(right=0.75)
+
+        attrs = self.compute_SW_attrs(indX,indZ,ds)
+        # {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
+
+        ax.plot(
+            attrs['perX'],attrs['UX'],
+            'xb', ms=6,mew=1.5,label='U',)
+        ax.plot(
+            attrs['perX'],attrs['cX'],
+            '+r', ms=6,mew=1.5,label='c',)
+
+        ax.plot(ds.U_ray.sel(x=0).f,ds.U_ray.sel(x=0).values,'b-')
+        ax.plot(ds.c_ray.sel(x=0).f,ds.c_ray.sel(x=0).values,'r-')
+
+        ax.legend()
+        ax.set_ylim(1,3)
+        ax.set_xlim(0,1.5)
+        ax.set_xlabel('Period (s)')
+        ax.set_ylabel('Velocity (km/s)')
+
+        ax_ampl = ax.twinx()
+        ax_ampl.plot(
+            attrs['perX'],10*np.log10(attrs['AX']),
+            '^g', ms=6,mew=1.5,label='Amplitude',)
+        source_db = 10*np.log10(self.source_func_spectrum(2*np.pi*1/ds.c_ray.sel(x=0).f))
+        site_effect = 10*np.log10(ds.S_ray_horz.sel(x=0).values)
+        ax_ampl.plot(ds.c_ray.sel(x=0).f,(source_db+site_effect),'g-')
+        ax_ampl.set_ylabel('Amplitude (dB)',color='g')
+        # ax_ampl.set_ylim(-5,140)
+        ax_ampl.set_xlim(0,2)
+
+        ax_ell = ax.twinx()
+        ax_ell.spines["right"].set_position(("axes", 1.2))
+        ax_ell.set_frame_on(True)
+        ax_ell.patch.set_visible(False)
+        for sp in ax_ell.spines.values():
+            sp.set_visible(False)
+        ax_ell.spines["right"].set_visible(True)
+
+        ax_ell.plot(ds.ellip_ray.sel(x=0).f,ds.ellip_ray.sel(x=0).values,'C1-')
+        plt.plot(attrs['perX'],attrs['ell'],
+            '.C1', ms=6,mew=1.5,label='Ellipticity',)
+        # ax_ell.scatter(1/f,np.abs(HoverV_fft),marker='.')
+        ax_ell.set_ylim(0,2)
+        ax_ell.set_ylabel('ellipticity')
+        return fig,(ax,ax_ampl,ax_ell)
+
+    def plot_c_branches(self,ind,kmin,kmax):
+        tr = self[ind]
+        tr.ftanparam.preflag  = False # remove the flag
+        tr.aftan(
+            pmf = False,
+            piover4 = 2, # written for Z component
+            vmin = 2.15,
+            vmax= 3,
+            tmin = .05,
+            tmax= 1.4,
+            tresh= 50.0,
+            ffact= 1,
+            fmatch=5.0,
+            nfin=50,
+            npoints=10,
+        )
+        pha = tr.ftanparam.arr2_1[3, :tr.ftanparam.nfout2_1]
+        U = tr.ftanparam.arr2_1[2, :tr.ftanparam.nfout2_1]
+        omega = 2*np.pi/tr.ftanparam.arr2_1[1, :tr.ftanparam.nfout2_1]
+        dist = tr.stats.distance
+        fig = plt.figure()
+        for k in range(kmin,kmax,1):
+            c = lambda w: dist/(dist/U - (2*np.pi*k+pha)/w)
+            plt.plot(2*np.pi/omega,c(omega))
+        plt.show()
+
+        # Plot multiple possible c dispersion curves knowing the group dispersion but not the a priori c dispersion
+        pass
+
+    def plot_ellipt(self,indX,indZ,ds,t_start,t_end):
+
+        t_raw, raw_H, raw_Z, t_pmf, pmf_H, pmf_Z, H_hat, Z_hat, HoverV_hilb, f, H_tilde, Z_tilde, HoverV_fft = self.compute_ellipt_alternative(indX,indZ,t_start=t_start,t_end=t_end)
+        attrs = self.compute_SW_attrs(indX,indZ,ds)
+        # {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
+        fig = plt.figure(figsize=(12,10))
+        fig.add_subplot(4,2,1)
+        plt.plot(t_raw,raw_Z.data,'b-',lw='.25',label='Z')
+        plt.plot(t_pmf,pmf_Z.data,'k',lw='.25',label='Z')
+        plt.xlabel("time (s)")
+        plt.ylabel("Displacement (??)")
+
+        fig.add_subplot(4,2,2)
+        plt.plot(t_raw,raw_H.data,'b-',lw='.25',label='R')
+        plt.plot(t_pmf,pmf_H.data,'r',lw='.25',label='R')
+        plt.xlabel("time (s)")
+        plt.ylabel("Displacement (??)")
+
+        fig.add_subplot(4,1,2)
+        plt.plot(t_pmf,pmf_Z.data,'k',lw='.25',label='Z')
+        plt.plot(t_pmf,pmf_H.data,'r',lw='.25',label='R')
+        plt.legend()
+        plt.xlabel("time (s)")
+        plt.ylabel("Displacement (??)")
+
+        fig.add_subplot(4,4,9)
+        plt.plot(pmf_H.data,pmf_Z.data)
+        plt.xlabel("R")
+        plt.ylabel("Z")
+        window_lim = max(max(pmf_H.data),max(pmf_Z.data))*1.1
+        plt.ylim(-window_lim,window_lim)
+        plt.xlim(-window_lim,window_lim)
+        plt.gca().set_aspect('equal', adjustable='box')
+
+        fig.add_subplot(4,4,(10,12))
+
+        source = self.source_func_spectrum(2*np.pi*1/ds.c_ray.sel(x=0).f)
+        site_effect = ds.S_ray_horz.sel(x=0).values
+        geometric_diffusion = 1/2/np.pi/pmf_H.stats.distance
+        plt.loglog(1/ds.c_ray.sel(x=0).f,(source*site_effect),'g-')
+        plt.loglog(f,np.abs(Z_tilde),'C0')
+        plt.loglog(f,np.abs(H_tilde),'C2')
+        plt.loglog(f,np.abs(HoverV_fft),'C1')
+        plt.plot(1/attrs["perZ"],attrs["AZ"],'^C0', ms=2,mew=1.5,label='Amplitude',)
+        plt.plot(1/attrs["perX"],attrs["AX"],'^C2', ms=2,mew=1.5,label='Amplitude',)
+        # plt.xlim(f_hp,f_lp)
+
+
+        fig.add_subplot(4,1,4)
+        plt.hist(np.abs(HoverV_hilb),bins=100,range=(0,1),density=True,label='Hilbert')
+        plt.xlabel('H/V')
+        plt.ylabel('Count')
+        # Make the already existing plot to show the different methods to measure ellipticity
+        pass
 
 if __name__ == '__main__':
     import argparse

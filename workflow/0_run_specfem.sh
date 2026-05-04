@@ -1,27 +1,174 @@
-INPUT: Run name, path to config, source, mesh, nb of cpu (, cpu or gpu?)
-OUTPUT: specfem2d output files
+#!/usr/bin/env bash
+set -euo pipefail
 
-# # ! ./configure --with-mpi FLAGS_CHECK="-O2 -Wall -Wno-do-subscript -Wno-conversion -Wno-maybe-uninitialized" MPI_INC=/opt/homebrew/Cellar/open-mpi/5.0.9/include
-# ! ./configure CC=icc FC=ifort MPIFC=mpif90 MPI_INC=/opt/homebrew/Cellar/open-mpi/5.0.9/include
-# # parallel version w/ CUDA support
-# # --with-cuda=cuda10 CUDA_LIB=/usr/local/cuda/lib64 ==> CUDA INSTALLER DOES NOT WORK ON MACOS, BUT GPU COMPILER SEEMS TO BE FINE
+# INPUT: run name (-n), Par_file/config (-c), SOURCE file (-s), mesh/model file or directory (-m), CPUs (-p)
+# OUTPUT: SPECFEM2D DATA and OUTPUT_FILES copied to ${SAVE_DIRECTORY}/${RUN_NAME}
 
-# ! make clean
-# ! make -j2 all
+ENV_NAME="${SPECFEM_ENV:-}"
+SPECFEM_DIRECTORY="${SPECFEM_DIRECTORY:-$HOME/specfem2d}"
+SAVE_DIRECTORY="${SAVE_DIRECTORY:-$HOME/run_specfem2d}"
+NB_CPU=1
 
-# ! ./bin/xmeshfem2D
-# ! mpirun -np 8 ./bin/xmeshfem2D > OUTPUT_FILES/xmeshfem2D.log
+RUN_NAME=""
+CONFIG=""
+SOURCE=""
+MESH=""
+CALLING_DIRECTORY="$PWD"
 
-# ! ./bin/xspecfem2D
-# ! mpirun -np 8 ./bin/xspecfem2D > OUTPUT_FILES/xspecfem2D.log
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") -n RUN_NAME [-c PAR_FILE] [-s SOURCE_FILE] [-m MESH_FILE_OR_DIR] [-p NB_CPU]
 
-# %cd /Users/mantle8/
-# if os.path.exists(f"run_specfem2d/{run_name}"):
-#     print("Warning: OVERWRITING A PREVIOUS SAVE")
-# shutil.copytree('specfem2d/OUTPUT_FILES', f"run_specfem2d/{run_name}/OUTPUT_FILES/",dirs_exist_ok=True)
-# shutil.copytree('specfem2d/DATA', f"run_specfem2d/{run_name}/DATA/",dirs_exist_ok=True)
+Environment overrides:
+  SPECFEM_ENV          Optional mamba environment to activate.
+  SPECFEM_DIRECTORY   SPECFEM2D checkout. Default: $HOME/specfem2d
+  SAVE_DIRECTORY      Output archive root. Default: $HOME/run_specfem2d
+  CC, FC, MPIFC       Compilers. Defaults: gcc, gfortran, mpif90
+  MPI_INC             MPI include directory. Default: /opt/homebrew/Cellar/open-mpi/5.0.9/include
+EOF
+}
 
-# %cd /Users/mantle8/specfem2d/
-# ! rm OUTPUT_FILES/*
-# ! rm DATA/proc*_rho_vp_vs.dat
-# ! rm DATA/STATIONS
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+need_command() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+make_absolute_path() {
+    local path="$1"
+
+    if [[ "$path" == /* ]]; then
+        printf '%s\n' "$path"
+    else
+        printf '%s/%s\n' "$CALLING_DIRECTORY" "$path"
+    fi
+}
+
+copy_file() {
+    local source_path="$1"
+    local destination_path="$2"
+    local label="$3"
+
+    [[ -f "$source_path" ]] || die "$label file not found: $source_path"
+    cp "$source_path" "$destination_path"
+}
+
+stage_mesh() {
+    local mesh_path="$1"
+
+    [[ -e "$mesh_path" ]] || die "mesh path not found: $mesh_path"
+    if [[ -d "$mesh_path" ]]; then
+        cp -R "$mesh_path" "DATA/"
+    else
+        cp "$mesh_path" "DATA/"
+    fi
+}
+
+while getopts ":n:c:s:m:p:h" opt; do
+    case "$opt" in
+        n) RUN_NAME="$OPTARG" ;;
+        c) CONFIG="$OPTARG" ;;
+        s) SOURCE="$OPTARG" ;;
+        m) MESH="$OPTARG" ;;
+        p) NB_CPU="$OPTARG" ;;
+        h)
+            usage
+            exit 0
+            ;;
+        :)
+            usage >&2
+            die "option -$OPTARG requires an argument"
+            ;;
+        \?)
+            usage >&2
+            die "invalid option: -$OPTARG"
+            ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+[[ $# -eq 0 ]] || die "unexpected argument(s): $*"
+[[ -n "$RUN_NAME" ]] || die "run name is required. Use -n RUN_NAME"
+[[ "$NB_CPU" =~ ^[1-9][0-9]*$ ]] || die "CPU count must be a positive integer: $NB_CPU"
+
+SPECFEM_DIRECTORY="$(make_absolute_path "$SPECFEM_DIRECTORY")"
+SAVE_DIRECTORY="$(make_absolute_path "$SAVE_DIRECTORY")"
+if [[ -n "$CONFIG" ]]; then
+    CONFIG="$(make_absolute_path "$CONFIG")"
+fi
+if [[ -n "$SOURCE" ]]; then
+    SOURCE="$(make_absolute_path "$SOURCE")"
+fi
+if [[ -n "$MESH" ]]; then
+    MESH="$(make_absolute_path "$MESH")"
+fi
+
+[[ -d "$SPECFEM_DIRECTORY" ]] || die "SPECFEM directory not found: $SPECFEM_DIRECTORY"
+[[ -x "$SPECFEM_DIRECTORY/configure" ]] || die "SPECFEM configure script not found or not executable: $SPECFEM_DIRECTORY/configure"
+
+if [[ -n "$ENV_NAME" ]]; then
+    need_command mamba
+    eval "$(mamba shell hook --shell bash)"
+    mamba activate "$ENV_NAME"
+    echo "Activated mamba environment: $ENV_NAME"
+fi
+
+CC_BIN="${CC:-gcc}"
+FC_BIN="${FC:-gfortran}"
+MPIFC_BIN="${MPIFC:-mpif90}"
+MPI_INC="${MPI_INC:-/opt/homebrew/Cellar/open-mpi/5.0.9/include}"
+
+need_command "$CC_BIN"
+need_command "$FC_BIN"
+need_command "$MPIFC_BIN"
+need_command make
+if (( NB_CPU > 1 )); then
+    need_command mpirun
+fi
+
+cd "$SPECFEM_DIRECTORY"
+mkdir -p DATA OUTPUT_FILES
+
+rm -f OUTPUT_FILES/*
+rm -f DATA/proc*_rho_vp_vs.dat
+
+if [[ -n "$CONFIG" ]]; then
+    copy_file "$CONFIG" "DATA/Par_file" "config"
+fi
+if [[ -n "$SOURCE" ]]; then
+    copy_file "$SOURCE" "DATA/SOURCE" "source"
+fi
+if [[ -n "$MESH" ]]; then
+    stage_mesh "$MESH"
+fi
+
+configure_args=()
+if (( NB_CPU > 1 )); then
+    configure_args+=(--with-mpi)
+fi
+
+./configure "${configure_args[@]}" CC="$CC_BIN" FC="$FC_BIN" MPIFC="$MPIFC_BIN" MPI_INC="$MPI_INC"
+make clean
+make -j2 all
+
+if (( NB_CPU == 1 )); then
+    echo "Starting meshing in serial..."
+    ./bin/xmeshfem2D
+    echo "Running simulation in serial..."
+    ./bin/xspecfem2D
+else
+    echo "Starting meshing with $NB_CPU CPUs..."
+    mpirun -np "$NB_CPU" ./bin/xmeshfem2D > OUTPUT_FILES/xmeshfem2D.log
+    echo "Running simulation with $NB_CPU CPUs..."
+    mpirun -np "$NB_CPU" ./bin/xspecfem2D > OUTPUT_FILES/xspecfem2D.log
+fi
+
+run_save_directory="$SAVE_DIRECTORY/$RUN_NAME"
+mkdir -p "$run_save_directory/OUTPUT_FILES" "$run_save_directory/DATA"
+cp -R OUTPUT_FILES/. "$run_save_directory/OUTPUT_FILES/"
+cp -R DATA/. "$run_save_directory/DATA/"
+
+echo "Saved SPECFEM2D output to: $run_save_directory"
