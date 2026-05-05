@@ -11,6 +11,7 @@ import warnings
 import hashlib
 
 import numpy as np
+import pandas as pd
 import xarray as xr
 from disba_modified import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity, AmplitudeSensitivity
 
@@ -294,7 +295,7 @@ class Specfem2DSection:
             dims = ('x')
         elif len(data.shape) == 2:
             coords = self.x_m, columns[0]['periods']
-            dims = ('x','f')
+            dims = ('x','periods')
         else: raise ValueError(f"Data should have either one (x) or two (x, f) dimension, not {len(data.shape)} dimensions.")
         return xr.DataArray(data,coords,dims)
     
@@ -316,11 +317,16 @@ class Specfem2DSection:
     def _columns_results2xr(self, path, analyzer, ref_ix, ref_iy, run_name, refR, refL):
         ds = dict()
         columns = dict()
+        nx, ny, nz = self.vp_mps.shape
         for f in path:
             ix = int(f.split('/')[-1].split('_')[1][2:])
-            columns[ix] = np.load(f)
+            with np.load(f) as a:
+                columns[ix] = dict()
+                for key in a.files:
+                    columns[ix][key] = a[key]
 
-        for var in columns[0].files:
+
+        for var in columns[0].keys():
             ds[var] = self._cube_npz_to_dataarray(var,columns)
 
         attrs = {
@@ -338,13 +344,78 @@ class Specfem2DSection:
         ds = xr.Dataset(ds,attrs=attrs)
 
         ampl_lov, ampl_ray_h, ampl_ray_v = self._amplification(ds,refR,refL)
-        ds["ampl_lov"] = xr.DataArray(ampl_lov,{'x':self.x_m,'f':ds.f},('x','f'))
-        ds["ampl_ray_h"] = xr.DataArray(ampl_ray_h,{'x':self.x_m,'f':ds.f},('x','f'))
-        ds["ampl_ray_v"] = xr.DataArray(ampl_ray_v,{'x':self.x_m,'f':ds.f},('x','f'))
+        ds["ampl_lov"] = xr.DataArray(ampl_lov,{'x':self.x_m,'periods':ds.periods},('x','periods'))
+        ds["ampl_ray_h"] = xr.DataArray(ampl_ray_h,{'x':self.x_m,'periods':ds.periods},('x','periods'))
+        ds["ampl_ray_v"] = xr.DataArray(ampl_ray_v,{'x':self.x_m,'periods':ds.periods},('x','periods'))
 
         # ds.to_netcdf(os.path.dirname(os.path.dirname(outdir))+'/1d_swamp.netcdf')
         self.xr_results = ds
         return ds
+    
+    def attach_observation(self,st,refX):
+        attrs_list = list()
+        distances = list()
+        for i in range(len(st)//2):
+            assert st[2*i].stats.distance == st[2*i+1].stats.distance
+            assert st[2*i].stats.channel == 'CXX'
+            assert st[2*i+1].stats.channel == 'CXZ'
+            distances.append(st[2*i].stats.distance)
+            try:
+                attrs_list.append(st.compute_SW_attrs(2*i,2*i+1,self.xr_results))
+            except ZeroDivisionError:
+                attrs_list.append('Error')
+
+        nx = len(st)//2
+        nT = st[0].ftanparam.nfout2_2
+        periods = attrs_list[0]["perX"]
+
+        cphvel = np.full((nx, nT),np.nan)
+        grpvel = np.full((nx, nT),np.nan)
+        ampltX = np.full((nx, nT),np.nan)
+        ampltZ = np.full((nx, nT),np.nan)
+        ampliX = np.full((nx, nT),np.nan)
+        ampliZ = np.full((nx, nT),np.nan)
+        ellipt = np.full((nx, nT),np.nan)
+        
+        for i in range(len(st)//2):
+            if attrs_list[i] == 'Error':
+                continue
+            cphvel[i,:] = attrs_list[i]['cX']
+            grpvel[i,:] = attrs_list[i]['UX']
+            ampltX[i,:] = attrs_list[i]['AX']
+            ampltZ[i,:] = attrs_list[i]['AZ']
+            ampliX[i,:] = attrs_list[i]['AX']/attrs_list[refX]['AX']
+            ampliZ[i,:] = attrs_list[i]['AZ']/attrs_list[refX]['AZ']
+            ellipt[i,:] = attrs_list[i]['ell']
+
+        c_ray = xr.DataArray(cphvel,{'x':distances,"period":periods},("x","period"))
+        U_ray = xr.DataArray(grpvel,{'x':distances,"period":periods},("x","period"))
+        Amplt_ray_horz = xr.DataArray(ampltX,{'x':distances,"period":periods},("x","period"))
+        Amplt_ray_vert = xr.DataArray(ampltZ,{'x':distances,"period":periods},("x","period"))
+        ampl_ray_h = xr.DataArray(ampliX,{'x':distances,"period":periods},("x","period"))
+        ampl_ray_v = xr.DataArray(ampliZ,{'x':distances,"period":periods},("x","period"))
+        ellip_ray = xr.DataArray(ellipt,{'x':distances,"period":periods},("x","period"))
+
+        attrs = {"ref_site_indexX":refX}
+        ds = xr.Dataset({
+            "c_ray":c_ray,
+            "U_ray":U_ray,
+            "Amplt_ray_horz":Amplt_ray_horz,
+            "Amplt_ray_vert":Amplt_ray_vert,
+            "ampl_ray_h":ampl_ray_h,
+            "ampl_ray_v":ampl_ray_v,
+            "ellip_ray":ellip_ray,
+            },
+            attrs=attrs)
+        self.xr_observed = ds
+        return ds
+    
+    def _merge_one_attr(self,attrname):
+        theory = self.xr_observed[attrname].to_pandas
+        observ = self.xr_results[attrname].to_pandas
+
+        df = pd.merge_asof(theory,observ,on='periods')
+        da = df.to_xarray()
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results
@@ -353,7 +424,7 @@ class Specfem2DSection:
 
         fig = plt.figure(figsize=(14,20))
         ax = fig.add_subplot(4,2,1)
-        cm = ax.pcolormesh(ds.x,ds.f,ds.c_ray.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.c_ray.data.T,cmap='plasma')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
         fig.colorbar(cm, pad=0.1, label='C rayleigh (km/s)')
@@ -361,7 +432,7 @@ class Specfem2DSection:
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,2)
-        cm = ax.pcolormesh(ds.x,ds.f,ds.c_lov.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.c_lov.data.T,cmap='plasma')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
         fig.colorbar(cm, pad=0.1, label='C Love (km/s)')
@@ -369,7 +440,7 @@ class Specfem2DSection:
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,3)
-        cm = ax.pcolormesh(ds.x,ds.f,ds.U_ray.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.U_ray.data.T,cmap='plasma')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
         fig.colorbar(cm, pad=0.1, label='U rayleigh (km/s)')
@@ -377,7 +448,7 @@ class Specfem2DSection:
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,4)
-        cm = ax.pcolormesh(ds.x,ds.f,ds.U_lov.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.U_lov.data.T,cmap='plasma')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
         fig.colorbar(cm, pad=0.1, label='U Love (km/s)')
@@ -385,7 +456,7 @@ class Specfem2DSection:
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,5)
-        cm = ax.pcolormesh(ds.x,ds.f,ds.U_ray.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.U_ray.data.T,cmap='plasma')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
         fig.colorbar(cm, pad=0.1, label='U rayleigh (km/s)')
@@ -435,9 +506,9 @@ class Specfem2DSection:
         color_rho = 'lightseagreen'
 
         ax = fig.add_subplot(2,3,1)
-        ax.semilogy(ds.ampl_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
-        ax.semilogy(ds.ampl_ray_h[ix,:],ds.f,color=color_ray,ls='--',label='Ray H')
-        ax.semilogy(ds.ampl_ray_v[ix,:],ds.f,color=color_ray,ls='-',label='Ray V')
+        ax.semilogy(ds.ampl_lov[ix,:],ds.periods,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.ampl_ray_h[ix,:],ds.periods,color=color_ray,ls='--',label='Ray H')
+        ax.semilogy(ds.ampl_ray_v[ix,:],ds.periods,color=color_ray,ls='-',label='Ray V')
         ax.set_xlim(.9,2)
         plt.gca().invert_yaxis()
         ax.set_ylabel('Periods [s]')
@@ -446,8 +517,8 @@ class Specfem2DSection:
         ax.legend()
 
         ax = fig.add_subplot(2,3,2)
-        ax.semilogy(ds.U_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
-        ax.semilogy(ds.U_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        ax.semilogy(ds.U_lov[ix,:],ds.periods,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.U_ray[ix,:],ds.periods,color=color_ray,ls='-',label='Ray')
         plt.gca().invert_yaxis()
         ax.grid(which='both')
         ax.set_xlabel('Group velocity [km/s]')
@@ -455,15 +526,15 @@ class Specfem2DSection:
 
 
         ax = fig.add_subplot(2,3,3)
-        ax.semilogy(ds.c_lov[ix,:],ds.f,color=color_lov,ls='-',label='Love')
-        ax.semilogy(ds.c_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        ax.semilogy(ds.c_lov[ix,:],ds.periods,color=color_lov,ls='-',label='Love')
+        ax.semilogy(ds.c_ray[ix,:],ds.periods,color=color_ray,ls='-',label='Ray')
         plt.gca().invert_yaxis()
         ax.grid(which='both')
         ax.set_xlabel('Phase velocity [km/s]')
         ax.legend()
 
         ax = fig.add_subplot(2,3,4)
-        ax.semilogy(ds.ellip_ray[ix,:],ds.f,color=color_ray,ls='-',label='Ray')
+        ax.semilogy(ds.ellip_ray[ix,:],ds.periods,color=color_ray,ls='-',label='Ray')
         plt.gca().invert_yaxis()
         ax.grid(which='both')
         ax.set_ylabel('Periods [s]')
@@ -483,7 +554,6 @@ class Specfem2DSection:
         plt.gca().invert_yaxis()
         ax.set_xlabel('Density [kg/m3]', color=color_rho)
         ax.tick_params(axis='x', colors=color_rho)
-        ax.legend()
         ax.set_xlim(0,4)
 
         ax = fig.add_subplot(2,3,6)
@@ -499,7 +569,6 @@ class Specfem2DSection:
         plt.gca().invert_yaxis()
         ax.set_xlabel('Density [kg/m3]', color=color_rho)
         ax.tick_params(axis='x', colors=color_rho)
-        ax.legend()
         ax.set_xlim(0,4)
 
         fig.savefig(outfile+'.png',dpi=500)
@@ -508,7 +577,7 @@ class Specfem2DSection:
     def plot_sensitivity_period(self,period,ix,output_format = '/Users/mantle8/run_specfem2d/{}/SWAMP/'):
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = f"{output_format.format(run_name)}_sens_T{period:g}_ix{ix:04d}"
+        outfile = f"{output_format.format(run_name)}sensitivity_T{period:g}_ix{ix:04d}"
         fig = plt.figure(figsize=(12,12))
         plt.subplots_adjust(hspace=.35)
         model = self.build_layered_model(ix)
@@ -646,9 +715,14 @@ class Specfem2DSection:
         ax.set_xlim(1.5,3)
         ax.grid(which='both')
 
-
         fig.savefig(outfile+'.png',dpi=500)
         fig.savefig(outfile+'.pdf',dpi=500)
+
+    def plot_observation_anomaly():
+        '''
+        Plot disba results and observed results
+        make the comparison between both
+        '''
 
 
 class SurfaceWave1DAnalyzer:
