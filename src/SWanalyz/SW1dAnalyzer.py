@@ -245,7 +245,7 @@ class Specfem2DSection:
         self.rho_kgm3 = self.rho_kgm3[indx,:,:][:,:,indz]
         self.depth_m = self.depth_m[indz]
         self.surface_elevation_m = self.surface_elevation_m[indx]
-        self.x_m = self.x_m[indx]
+        self.x_m = self.pos_sta.x # self.x_m[indx]
         pass
 
     def _resample2regular(self,dz=100):
@@ -457,13 +457,13 @@ class Specfem2DSection:
             ampliZ[i,:] = attrs_list[i]['AZ']/refAZ
             ellipt[i,:] = attrs_list[i]['ell']
 
-        c_ray = xr.DataArray(cphvel,{'x':distances,"period":periods},("x","period"))
-        U_ray = xr.DataArray(grpvel,{'x':distances,"period":periods},("x","period"))
-        Amplt_ray_horz = xr.DataArray(ampltX,{'x':distances,"period":periods},("x","period"))
-        Amplt_ray_vert = xr.DataArray(ampltZ,{'x':distances,"period":periods},("x","period"))
-        ampl_ray_h = xr.DataArray(ampliX,{'x':distances,"period":periods},("x","period"))
-        ampl_ray_v = xr.DataArray(ampliZ,{'x':distances,"period":periods},("x","period"))
-        ellip_ray = xr.DataArray(ellipt,{'x':distances,"period":periods},("x","period"))
+        c_ray = xr.DataArray(cphvel,{'x':distances,"periods":periods},("x","periods"))
+        U_ray = xr.DataArray(grpvel,{'x':distances,"periods":periods},("x","periods"))
+        Amplt_ray_horz = xr.DataArray(ampltX,{'x':distances,"periods":periods},("x","periods"))
+        Amplt_ray_vert = xr.DataArray(ampltZ,{'x':distances,"periods":periods},("x","periods"))
+        ampl_ray_h = xr.DataArray(ampliX,{'x':distances,"periods":periods},("x","periods"))
+        ampl_ray_v = xr.DataArray(ampliZ,{'x':distances,"periods":periods},("x","periods"))
+        ellip_ray = xr.DataArray(ellipt,{'x':distances,"periods":periods},("x","periods"))
 
         attrs = {"ref_site_indexX":refX,
                  "xsource":st.xsource}
@@ -480,47 +480,30 @@ class Specfem2DSection:
         self.xr_observed = ds
         return ds
     
-    def _merge_one_attr(self,attrname,):
-        xsource = self.xr_observed.attrs["xsource"]
-        observ = self.xr_observed[attrname]#.to_pandas()
-        predic = self.xr_results[attrname]#.to_pandas()
-        
-        observ['distance'] = observ.x
-        predic['distance'] = predic.x - xsource
-
-        obsv_aligned, pred_aligned = xr.align(observ,predic, join='left')
-
-        # observ = pd.DataFrame(data=self.xr_observed[attrname].values,    # values
-        #      index=np.arange(len(self.xr_observed[attrname].x.values)),
-        #      columns=self.xr_observed[attrname].period.values)
-        # observ['distance'] = self.xr_observed[attrname].x.values
-        # observ=observ.astype(np.float32)
-
-        # theory = pd.DataFrame(data=self.xr_results[attrname].values,    # values
-        #      index=np.arange(len(self.xr_results[attrname].x.values)),
-        #      columns=self.xr_results[attrname].periods.values)
-        # theory['distance'] = self.xr_results[attrname].x.values - xsource
-        # theory = theory.astype(np.float32)
-
-        # df = pd.merge_asof(observ,theory,on='distance',)
-        # da = xr.DataArray(df.values.T,coords={"periods":list(df.columns),"distances":df.distance.values},dims=("periods","distances"))
-
-        return obsv_aligned, pred_aligned
+    def attach_predictions(self,path_nc):
+        ds = xr.open_dataset(path_nc,engine='netcdf4')
+        self.xr_results = ds
+        pass
 
     def compare_obs_pred(self):
-        ds = dict()
+        refX = self.xr_observed.attrs['ref_site_indexX']
         try: self.xr_observed
         except: 
             print(f'self.xr_observed not defined, which means no observation data have been given. Make sure you have follow the proper steps. Concider running self.attach_observation().')
             raise AttributeError()
-        for attr in self.xr_observed.keys():
-            obsv,pred = self._merge_one_attr(attr)
-            ds[f'{attr}_obs'] = obsv
-            ds[f'{attr}_pred'] = pred
-
-        ds = xr.Dataset(ds,attrs=self.xr_observed.attrs)
-        self.xr_merged = ds
-        return ds
+        a = SurfaceWave1DAnalyzer(periods=self.xr_observed.periods.values)
+        ds_pred = self.apply_analyser(a,ref_ix=refX,ref_iy=0,run_name=self.run_name)
+        dict_obs = dict()
+        for k in self.xr_observed.keys():
+            dict_obs[k] = k+'_obs'
+        dict_pred = dict()
+        for k in ds_pred.keys():
+            dict_pred[k] = k+'_pred'
+        ds1 = self.xr_observed.rename_vars(dict_obs)
+        ds2 = ds_pred.rename_vars(dict_pred)
+        ds2['x'] = ds2.x - ds1.attrs['xsource']
+        self.xr_merged = xr.merge([ds1,ds2])
+        return self.xr_merged
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results

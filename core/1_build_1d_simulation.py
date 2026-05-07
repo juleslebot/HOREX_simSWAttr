@@ -33,13 +33,12 @@ parser.add_argument("--output_root", help="Path to save figures and netcdf",
 args = parser.parse_args()
 
 # Open files and create python object
-filepaths = glob.glob(f'{args.source_root}/{args.n}/DATA/proc*_rho_vp_vs.dat')
-sect = swamp.Specfem2DSection.from_specfem_proc_files(filepaths)
+sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resample=True)
 analyzer = swamp.SurfaceWave1DAnalyzer(periods=np.logspace(np.log10(args.tmin),np.log10(args.tmax),args.nbt))
 
 # Create and save netcdf
 ds = sect.apply_analyser(analyzer,ref_ix=args.refx,ref_iy=args.refy,run_name=args.n)
-ds.to_netcdf(f'{args.output_root}/{args.n}/dispertion_refx{args.refx}.netcdf')
+ds.to_netcdf(f'{args.output_root}/{args.n}/dispertion_pred_refx{args.refx}.netcdf')
 
 # Make some plots
 sect.plot_cross_section()
