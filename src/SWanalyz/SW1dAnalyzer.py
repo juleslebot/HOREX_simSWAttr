@@ -77,7 +77,11 @@ class Specfem2DSection:
         depth_m: np.ndarray,
         surface_elevation_m: np.ndarray,
         x_m: np.ndarray,
+        run_name: str,
+        resample: bool= True,
+        dz:int=100,
     ):
+        self.run_name = run_name
         self.vp_mps = np.asarray(vp_mps, float)
         self.vs_mps = np.asarray(vs_mps, float)
         self.rho_kgm3 = np.asarray(rho_kgm3, float)
@@ -95,14 +99,20 @@ class Specfem2DSection:
             raise ValueError("x grid size does not match cube shape")
         if self.vp_mps.shape[2] != self.depth_m.size:
             raise ValueError("depth grid size does not match cube shape")
+        
+        if resample:
+            self._downsample()
+            self._resample2regular(dz=dz)
+        pass
 
     @classmethod
-    def from_specfem_proc_files(cls, filepaths: Sequence[str]) -> "Specfem2DSection":
+    def from_specfem_proc_files(cls, run_name:str, resample=True) -> "Specfem2DSection":
         """
         Build a depth-referenced section from SPECFEM2D proc*_rho_vp_vs.dat files.
 
         Expected columns are: x, z, rho, vp, vs.
         """
+        filepaths = glob.glob(f'/Users/mantle8/run_specfem2d/{run_name}/DATA/proc*_rho_vp_vs.dat')
         mesh = cls._stack_proc_files(filepaths)
         x = mesh[:, 0]
         z = mesh[:, 1]
@@ -142,6 +152,8 @@ class Specfem2DSection:
             depth_m=depth_vector,
             surface_elevation_m=surface_elevation,
             x_m=x_grid,
+            run_name=run_name,
+            resample=resample,
         )
 
     @staticmethod
@@ -213,6 +225,59 @@ class Specfem2DSection:
         rho_gcc = rho / 1000.0
 
         return LayeredModel(thickness_km, vp_kms, vs_kms, rho_gcc)
+
+    def _downsample(self,base_dir="~/run_specfem2d"):
+        base_dir = os.path.expanduser(os.path.join(base_dir, self.run_name))
+        output_dir = os.path.join(base_dir, "OUTPUT_FILES")
+        station_path = os.path.join(output_dir, "output_list_stations.txt")
+        self.pos_sta = pd.read_csv(station_path, sep=r"\s+", names=("name", "network", "x", "z"))
+
+        indx = list()
+        indz = [0,self.vp_mps.shape[2]-1] # The bottom and the top of the model should always be kept
+        for i,x in enumerate(self.pos_sta.x):
+            indx.append(np.searchsorted(self.x_m,x))
+            disc = np.where(np.abs(np.diff(self.rho_kgm3[i,0,:]))>1E-2)
+            indz.append(*disc[0])
+            indz.append(*disc[0]+1)
+        indz = np.sort(np.unique(indz))
+        self.vp_mps = self.vp_mps[indx,:,:][:,:,indz]
+        self.vs_mps = self.vs_mps[indx,:,:][:,:,indz]
+        self.rho_kgm3 = self.rho_kgm3[indx,:,:][:,:,indz]
+        self.depth_m = self.depth_m[indz]
+        self.surface_elevation_m = self.surface_elevation_m[indx]
+        self.x_m = self.x_m[indx]
+        pass
+
+    def _resample2regular(self,dz=100):
+        new_depth_m = np.arange(self.depth_m[0],self.depth_m[-1],-dz)
+        new_vp_mps = np.full((self.vp_mps.shape[0],self.vp_mps.shape[1],len(new_depth_m)), np.nan)
+        new_vs_mps = np.full_like(new_vp_mps, np.nan)
+        new_rho_kgm3 = np.full_like(new_vp_mps, np.nan)
+        for ix,x in enumerate(self.x_m):
+            for iz,z in enumerate(new_depth_m):
+                ind = np.searchsorted(np.flip(self.depth_m),z)
+                ind = self.depth_m.shape[0] - ind - 1
+                if ind>=new_depth_m.shape[0]-1:
+                    new_vp_mps[ix,:,iz] = self.vp_mps[ix,:,ind]
+                    new_vs_mps[ix,:,iz] = self.vs_mps[ix,:,ind]
+                    new_rho_kgm3[ix,:,iz] = self.rho_kgm3[ix,:,ind]
+                elif self.rho_kgm3[ix,:,ind]==self.rho_kgm3[ix,:,ind+1]:
+                    new_vp_mps[ix,:,iz] = self.vp_mps[ix,:,ind]
+                    new_vs_mps[ix,:,iz] = self.vs_mps[ix,:,ind]
+                    new_rho_kgm3[ix,:,iz] = self.rho_kgm3[ix,:,ind]
+                elif z-self.depth_m[ind] <= self.depth_m[ind+1]-z:
+                    new_vp_mps[ix,:,iz] = self.vp_mps[ix,:,ind]
+                    new_vs_mps[ix,:,iz] = self.vs_mps[ix,:,ind]
+                    new_rho_kgm3[ix,:,iz] = self.rho_kgm3[ix,:,ind]
+                else:
+                    new_vp_mps[ix,:,iz] = self.vp_mps[ix,:,ind+1]
+                    new_vs_mps[ix,:,iz] = self.vs_mps[ix,:,ind+1]
+                    new_rho_kgm3[ix,:,iz] = self.rho_kgm3[ix,:,ind+1]
+        self.vp_mps = new_vp_mps
+        self.vs_mps = new_vs_mps
+        self.rho_kgm3 = new_rho_kgm3
+        self.depth_m = new_depth_m
+        pass
     
     def _column_signature(self,ix, iy):
             
@@ -376,16 +441,20 @@ class Specfem2DSection:
         ampliX = np.full((nx, nT),np.nan)
         ampliZ = np.full((nx, nT),np.nan)
         ellipt = np.full((nx, nT),np.nan)
-        
-        for i in range(len(st)//2):
+        try:
+            refAX = attrs_list[refX]['AX']
+            refAZ = attrs_list[refX]['AZ']
+        except IndexError:
+            raise IndexError(f'No station at index {refX}. Please choose another value for refX and try again.')
+        for i in range(nx):
             if attrs_list[i] == 'Error':
                 continue
             cphvel[i,:] = attrs_list[i]['cX']
             grpvel[i,:] = attrs_list[i]['UX']
             ampltX[i,:] = attrs_list[i]['AX']
             ampltZ[i,:] = attrs_list[i]['AZ']
-            ampliX[i,:] = attrs_list[i]['AX']/attrs_list[refX]['AX']
-            ampliZ[i,:] = attrs_list[i]['AZ']/attrs_list[refX]['AZ']
+            ampliX[i,:] = attrs_list[i]['AX']/refAX
+            ampliZ[i,:] = attrs_list[i]['AZ']/refAZ
             ellipt[i,:] = attrs_list[i]['ell']
 
         c_ray = xr.DataArray(cphvel,{'x':distances,"period":periods},("x","period"))
@@ -396,12 +465,13 @@ class Specfem2DSection:
         ampl_ray_v = xr.DataArray(ampliZ,{'x':distances,"period":periods},("x","period"))
         ellip_ray = xr.DataArray(ellipt,{'x':distances,"period":periods},("x","period"))
 
-        attrs = {"ref_site_indexX":refX}
+        attrs = {"ref_site_indexX":refX,
+                 "xsource":st.xsource}
         ds = xr.Dataset({
             "c_ray":c_ray,
             "U_ray":U_ray,
-            "Amplt_ray_horz":Amplt_ray_horz,
-            "Amplt_ray_vert":Amplt_ray_vert,
+            "S_ray_horz":Amplt_ray_horz,
+            "S_ray_vert":Amplt_ray_vert,
             "ampl_ray_h":ampl_ray_h,
             "ampl_ray_v":ampl_ray_v,
             "ellip_ray":ellip_ray,
@@ -410,12 +480,47 @@ class Specfem2DSection:
         self.xr_observed = ds
         return ds
     
-    def _merge_one_attr(self,attrname):
-        theory = self.xr_observed[attrname].to_pandas
-        observ = self.xr_results[attrname].to_pandas
+    def _merge_one_attr(self,attrname,):
+        xsource = self.xr_observed.attrs["xsource"]
+        observ = self.xr_observed[attrname]#.to_pandas()
+        predic = self.xr_results[attrname]#.to_pandas()
+        
+        observ['distance'] = observ.x
+        predic['distance'] = predic.x - xsource
 
-        df = pd.merge_asof(theory,observ,on='periods')
-        da = df.to_xarray()
+        obsv_aligned, pred_aligned = xr.align(observ,predic, join='left')
+
+        # observ = pd.DataFrame(data=self.xr_observed[attrname].values,    # values
+        #      index=np.arange(len(self.xr_observed[attrname].x.values)),
+        #      columns=self.xr_observed[attrname].period.values)
+        # observ['distance'] = self.xr_observed[attrname].x.values
+        # observ=observ.astype(np.float32)
+
+        # theory = pd.DataFrame(data=self.xr_results[attrname].values,    # values
+        #      index=np.arange(len(self.xr_results[attrname].x.values)),
+        #      columns=self.xr_results[attrname].periods.values)
+        # theory['distance'] = self.xr_results[attrname].x.values - xsource
+        # theory = theory.astype(np.float32)
+
+        # df = pd.merge_asof(observ,theory,on='distance',)
+        # da = xr.DataArray(df.values.T,coords={"periods":list(df.columns),"distances":df.distance.values},dims=("periods","distances"))
+
+        return obsv_aligned, pred_aligned
+
+    def compare_obs_pred(self):
+        ds = dict()
+        try: self.xr_observed
+        except: 
+            print(f'self.xr_observed not defined, which means no observation data have been given. Make sure you have follow the proper steps. Concider running self.attach_observation().')
+            raise AttributeError()
+        for attr in self.xr_observed.keys():
+            obsv,pred = self._merge_one_attr(attr)
+            ds[f'{attr}_obs'] = obsv
+            ds[f'{attr}_pred'] = pred
+
+        ds = xr.Dataset(ds,attrs=self.xr_observed.attrs)
+        self.xr_merged = ds
+        return ds
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results

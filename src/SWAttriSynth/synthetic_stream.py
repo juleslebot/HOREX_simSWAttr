@@ -319,7 +319,7 @@ class stream_synth(obs.Stream):
         return t_raw, raw_H, raw_Z, t_pmf, pmf_H, pmf_Z, H_hat, Z_hat, HoverV_hilb, f, H_tilde, Z_tilde, HoverV_fft
 
     def compute_SW_attrs(self,ind_trX,ind_trZ,ds,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
-        predV = np.vstack((ds.c_ray.sel(x=0).periods.values,ds.c_ray.sel(x=0).values)).T
+        predV = np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=ind_trX//2).values)).T
         fpX = self._make_aftan(ind_trX,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
         fpZ = self._make_aftan(ind_trZ,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
       
@@ -634,7 +634,7 @@ class stream_synth(obs.Stream):
             npoints=100, 
             # tmin= 1/freqmin,
             # tmax = 1/freqmax,
-            predV= np.vstack((ds.c_ray.sel(x=0).periods.values,ds.c_ray.sel(x=0).values)).T,
+            predV= np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=0).values)).T,
             **kwargs)
         
         tr_r = st_ref[ref_ind].copy()#.filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
@@ -653,7 +653,7 @@ class stream_synth(obs.Stream):
             fmatch=3.0,
             nfin=28,
             npoints=100, 
-            predV= np.vstack((ds.c_ray.sel(x=0).periods.values,ds.c_ray.sel(x=0).values)).T,
+            predV= np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=0).values)).T,
             piover4 = 0.0,) #3
      
         fp = tr.ftanparam
@@ -672,8 +672,8 @@ class stream_synth(obs.Stream):
             fp_r.arr2_2[1, :fp_r.nfout2_2],fp_r.arr2_2[3, :fp_r.nfout2_2],
             ec='r', s=6,label='c pyprop',marker='o',fc='none')
 
-        ax.plot(ds.U_ray.sel(x=0).periods,ds.U_ray.sel(x=0).values,'b-')
-        ax.plot(ds.c_ray.sel(x=0).periods,ds.c_ray.sel(x=0).values,'r-')
+        ax.plot(ds.U_ray.periods,ds.U_ray.isel(x=0).values,'b-')
+        ax.plot(ds.c_ray.periods,ds.c_ray.isel(x=0).values,'r-')
 
 
         ax.legend(loc=7)
@@ -693,11 +693,11 @@ class stream_synth(obs.Stream):
         ax.scatter(
             fp_r.arr2_2[1, :fp.nfout2_2],fp.arr2_2[4, :fp.nfout2_2],
             marker='^',ec='g',fc='none', s=25,label='Amplitude pyprop',)
-        source_db = 10*np.log10(source_time_func(2*np.pi*ds.c_ray.sel(x=0).periods))
-        site_db = ds.S_ray_vert.sel(x=0).values
-        ax.plot(ds.c_ray.sel(x=0).periods,-1*(source_db+site_db),'g-')
+        source_db = 10*np.log10(source_time_func(2*np.pi*ds.c_ray.periods))
+        site_db = ds.S_ray_vert.isel(x=0).values
+        ax.plot(ds.c_ray.periods,-1*(source_db+site_db),'g-')
         ax.vlines([1/freqmin,1/freqmax],ymin=ax.get_ylim()[0],ymax=ax.get_ylim()[1],colors='k')
-        # ax.plot(ds.c_ray.sel(x=0).periods,100*site_db,'g-.',label='Site term for Vert Ray')
+        # ax.plot(ds.c_ray.periods,100*site_db,'g-.',label='Site term for Vert Ray')
         ax.set_ylabel('Amplitude (dB)',color='g')
 
         ax = axs[2]
@@ -720,6 +720,7 @@ class stream_synth(obs.Stream):
             return fig, axs
         
     def plot_attrs(self,indX,indZ,ds):
+        ind_xr = np.searchsorted(ds.x.values,self[-2].stats.distance + self.xsource)
         fig, ax = plt.subplots(figsize=(8,4))
         fig.subplots_adjust(right=0.75)
 
@@ -732,9 +733,9 @@ class stream_synth(obs.Stream):
         ax.plot(
             attrs['perX'],attrs['cX'],
             '+r', ms=6,mew=1.5,label='c',)
-
-        ax.plot(ds.U_ray.sel(x=0).periods,ds.U_ray.sel(x=0).values,'b-')
-        ax.plot(ds.c_ray.sel(x=0).periods,ds.c_ray.sel(x=0).values,'r-')
+        if indX < 0: indX = len(self) - indX
+        ax.plot(ds.U_ray.periods,ds.U_ray.isel(x=ind_xr).values,'b-')
+        ax.plot(ds.c_ray.periods,ds.c_ray.isel(x=ind_xr).values,'r-')
 
         ax.legend()
         ax.set_ylim(1,3)
@@ -746,9 +747,9 @@ class stream_synth(obs.Stream):
         ax_ampl.plot(
             attrs['perX'],10*np.log10(attrs['AX']),
             '^g', ms=6,mew=1.5,label='Amplitude',)
-        source_db = 10*np.log10(self.source_func_spectrum(2*np.pi*1/ds.c_ray.sel(x=0).periods))
-        site_effect = 10*np.log10(ds.S_ray_horz.sel(x=0).values)
-        ax_ampl.plot(ds.c_ray.sel(x=0).periods,(source_db+site_effect),'g-')
+        source_db = 10*np.log10(self.source_func_spectrum(2*np.pi*1/ds.c_ray.periods))
+        site_effect = 10*np.log10(ds.S_ray_horz.isel(x=ind_xr).values)
+        ax_ampl.plot(ds.c_ray.periods,(source_db+site_effect),'g-')
         ax_ampl.set_ylabel('Amplitude (dB)',color='g')
         # ax_ampl.set_ylim(-5,140)
         ax_ampl.set_xlim(0,2)
@@ -761,7 +762,7 @@ class stream_synth(obs.Stream):
             sp.set_visible(False)
         ax_ell.spines["right"].set_visible(True)
 
-        ax_ell.plot(ds.ellip_ray.sel(x=0).periods,ds.ellip_ray.sel(x=0).values,'C1-')
+        ax_ell.plot(ds.ellip_ray.periods,ds.ellip_ray.isel(x=ind_xr).values,'C1-')
         plt.plot(attrs['perX'],attrs['ell'],
             '.C1', ms=6,mew=1.5,label='Ellipticity',)
         # ax_ell.scatter(1/f,np.abs(HoverV_fft),marker='.')
@@ -834,10 +835,10 @@ class stream_synth(obs.Stream):
 
         fig.add_subplot(4,4,(10,12))
 
-        source = self.source_func_spectrum(2*np.pi*1/ds.c_ray.sel(x=0).periods)
-        site_effect = ds.S_ray_horz.sel(x=0).values
+        source = self.source_func_spectrum(2*np.pi*1/ds.c_ray.periods)
+        site_effect = ds.S_ray_horz.isel(x=indX//2).values
         geometric_diffusion = 1/2/np.pi/pmf_H.stats.distance
-        plt.loglog(1/ds.c_ray.sel(x=0).periods,(source*site_effect),'g-')
+        plt.loglog(1/ds.c_ray.periods,(source*site_effect),'g-')
         plt.loglog(f,np.abs(Z_tilde),'C0')
         plt.loglog(f,np.abs(H_tilde),'C2')
         plt.loglog(f,np.abs(HoverV_fft),'C1')
