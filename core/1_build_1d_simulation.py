@@ -34,7 +34,7 @@ args = parser.parse_args()
 
 # Open files and create python object
 sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resample=True)
-analyzer = swamp.SurfaceWave1DAnalyzer(periods=np.logspace(np.log10(args.tmin),np.log10(args.tmax),args.nbt))
+analyzer = swamp.SurfaceWave1DAnalyzer(periods=np.logspace(np.log10(args.tmin),np.log10(args.tmax),args.nbt),resample_dz_km=.1)
 
 # Create and save netcdf
 ds = sect.apply_analyser(analyzer,ref_ix=args.refx,ref_iy=args.refy,run_name=args.n)

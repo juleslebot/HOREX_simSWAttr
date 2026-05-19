@@ -5,6 +5,7 @@ import matplotlib.pyplot as plt
 import obspy as obs
 import os
 import pandas as pd
+from aftan import pyaftan as aftan
 
 class pyprop_generator():
     def __init__(self,run_name,model_section,st_specfem,nt,dt,source_central_freq,
@@ -96,9 +97,9 @@ class pyprop_generator():
                         'location':f'{dist:.6f}',
                         'channel': channel,
                         'sac': sac,
-                        'distance': dist,
+                        'distance': dist*1E+3,
                     }
-                    pyprop_st += obs.Trace(data=self.seismograms[i,j,:],header=stats)
+                    pyprop_st += aftan.aftantrace(data=self.seismograms[i,j,:],header=stats)
 
             pyprop_st.write(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed")
             df = pd.DataFrame(np.hstack(self.receivers.as_xy()),index=[f'S{i+1:04}' for i in range(self.seismograms.shape[0])],columns=('x','y'))
@@ -106,9 +107,9 @@ class pyprop_generator():
             df.to_csv(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.station_X_Y.csv",index_label='station')
         else : 
             station_x_y = pd.read_csv(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.station_X_Y.csv")
-            source_arr = np.loadtxt(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.source_X_Y_Z.txt")
+            # source_arr = np.loadtxt(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.source_X_Y_Z.txt")
             pyprop_st = obs.read(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed")
-            for tr in pyprop_st: 
+            for i,tr in enumerate(pyprop_st): 
                 d = station_x_y[station_x_y.station==tr.stats.station].dist.values[0]
                 tr.stats.distance = d
                 sac = {
@@ -117,6 +118,7 @@ class pyprop_generator():
                     'dist': d,
                 }
                 tr.stats.sac = sac
+                pyprop_st[i] = aftan.aftantrace(data=tr.data,header=tr.stats)
         self.stream = pyprop_st
         pass
 

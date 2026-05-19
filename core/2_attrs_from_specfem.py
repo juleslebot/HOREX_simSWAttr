@@ -39,7 +39,7 @@ sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resample=True)
 sect.attach_predictions(path_nc) # function has to be written
 
 # Create and save netcdf
-_ = sect.attach_observation(st,args.refx)
+_ = sect.attach_observation(st,args.refx,nfin=args.nbgauss)
 ds = sect.compare_obs_pred()
 ds.to_netcdf(f'{args.output_root}/{args.n}/dispertion_obs_refx{args.refx}.netcdf')
 

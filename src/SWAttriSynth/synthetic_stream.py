@@ -49,7 +49,7 @@ class stream_synth(obs.Stream):
         self._init_interfaces()
         self._init_data()
         self._init_simulation_properties()
-        self.filter('lowpass',freq=self.simulation_frequency_validity,zerophase=True)
+        # self.filter('lowpass',freq=self.simulation_frequency_validity,zerophase=True)
 
     def _parse_scalar(self, value):
         value = value.split('#', 1)[0].strip()
@@ -278,7 +278,7 @@ class stream_synth(obs.Stream):
     def _make_aftan(self,ind,**kwargs):
         tr = self[ind]
         tr.data = tr.data.astype(np.float32)
-        if tr.stats.channel == 'CXZ': piover4=2
+        if (tr.stats.channel == 'CXZ') or (tr.stats.channel == 'Z'): piover4=2
         else : piover4=0
 
         tr.aftan(
@@ -332,8 +332,13 @@ class stream_synth(obs.Stream):
         cZ = fpZ.arr2_2[3, :fpZ.nfout2_2]
         UZ = fpZ.arr2_2[2, :fpZ.nfout2_2]
         AZ = fpZ.arr2_2[7, :fpZ.nfout2_2]
+
+        try : e = AX/AZ
+        except Exception as err: 
+            print(err)
+            e = AX/CubicSpline(perZ,AZ)(perX)
+        # _,interX,interZ = np.intersect1d(AX,AZ,return_indices=True)
         
-        e = AX/AZ
         return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
 
     def select(self, network=None, station=None, location=None, channel=None,
@@ -749,8 +754,10 @@ class stream_synth(obs.Stream):
             '^g', ms=6,mew=1.5,label='Amplitude',)
         source_db = 10*np.log10(self.source_func_spectrum(2*np.pi*1/ds.c_ray.periods))
         site_effect = 10*np.log10(ds.S_ray_horz.isel(x=ind_xr).values)
-        ax_ampl.plot(ds.c_ray.periods,(source_db+site_effect),'g-')
+        ax_ampl.plot(ds.c_ray.periods,(source_db+site_effect),'g-',label='Site + Source')
+        ax_ampl.plot(ds.c_ray.periods,(site_effect),'g:',label='Site effect')
         ax_ampl.set_ylabel('Amplitude (dB)',color='g')
+        ax_ampl.legend()
         # ax_ampl.set_ylim(-5,140)
         ax_ampl.set_xlim(0,2)
 
