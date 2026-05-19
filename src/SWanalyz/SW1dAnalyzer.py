@@ -237,8 +237,11 @@ class Specfem2DSection:
         for i,x in enumerate(self.pos_sta.x):
             indx.append(np.searchsorted(self.x_m,x))
             disc = np.where(np.abs(np.diff(self.rho_kgm3[i,0,:]))>1E-2)
-            indz.append(*disc[0])
-            indz.append(*disc[0]+1)
+            try:
+                indz.append(*disc[0])
+                indz.append(*disc[0]+1)
+            except TypeError:
+                pass
         indz = np.sort(np.unique(indz))
         self.vp_mps = self.vp_mps[indx,:,:][:,:,indz]
         self.vs_mps = self.vs_mps[indx,:,:][:,:,indz]
@@ -417,20 +420,42 @@ class Specfem2DSection:
         self.xr_results = ds
         return ds
     
-    def attach_observation(self,st,refX):
-        attrs_list = list()
-        distances = list()
-        for i in range(len(st)//2):
+    def attach_observation(self,st,refX,**kwargs):
+        nx = len(st)//2
+        distances = np.empty(nx, dtype=float)
+        for i in range(nx):
             assert st[2*i].stats.distance == st[2*i+1].stats.distance
-            assert st[2*i].stats.channel == 'CXX'
-            assert st[2*i+1].stats.channel == 'CXZ'
-            distances.append(st[2*i].stats.distance)
+            assert (st[2*i].stats.channel == 'CXX') or (st[2*i].stats.channel == 'X')
+            assert (st[2*i+1].stats.channel == 'CXZ') or (st[2*i+1].stats.channel == 'Z')
+            distances[i] = st[2*i].stats.distance
+
+        local_c_ray = self.xr_results.c_ray.values
+        apparent_c_ray = local_c_ray.copy()
+        segment_distances = np.empty(nx, dtype=float)
+        segment_distances[0] = distances[0]
+        segment_distances[1:] = distances[1:] - distances[:-1]
+        travel_times = np.cumsum(segment_distances[:, None] / local_c_ray[:nx], axis=0)
+        np.divide(distances[:, None], travel_times, out=apparent_c_ray[:nx], where=travel_times != 0)
+        ds_apparent = self.xr_results.copy(deep=False)
+        ds_apparent["c_ray"] = xr.DataArray(apparent_c_ray, self.xr_results.c_ray.coords, self.xr_results.c_ray.dims)
+
+        attrs_list = list()
+        distances = distances.tolist()
+        arriv_time_g = list()
+        arriv_time_p = list()
+        st.pos_sta
+        for i in range(nx):
             try:
-                attrs_list.append(st.compute_SW_attrs(2*i,2*i+1,self.xr_results))
+                attrs_list.append(st.compute_SW_attrs(2*i,2*i+1,ds_apparent,**kwargs))
             except ZeroDivisionError:
                 attrs_list.append('Error')
+            # Compute local velocity from velocity integrated on the complete path
+            arriv_time_g.append(st[2*i].stats.distance/attrs_list[-1]['UX'])
+            arriv_time_p.append(st[2*i].stats.distance/attrs_list[-1]['cX'])
+            if i and st[2*i].stats.distance != distances[0]:
+                attrs_list[-1]['UX'] = (distances[i] - distances[i-1]) / (arriv_time_g[-1] - arriv_time_g[-2])
+                attrs_list[-1]['cX'] = (distances[i] - distances[i-1]) / (arriv_time_p[-1] - arriv_time_p[-2])
 
-        nx = len(st)//2
         nT = st[0].ftanparam.nfout2_2
         periods = attrs_list[0]["perX"]
 
@@ -594,12 +619,16 @@ class Specfem2DSection:
         color_rho = 'lightseagreen'
 
         ax = fig.add_subplot(2,3,1)
+        # ax.semilogy(ds.S_love[ix,:],ds.periods,color=color_lov,ls='-',label='Love')
+        # ax.semilogy(ds.S_ray_horz[ix,:],ds.periods,color=color_ray,ls='--',label='Ray H')
+        # ax.semilogy(ds.S_ray_vert[ix,:],ds.periods,color=color_ray,ls='-',label='Ray V')
         ax.semilogy(ds.ampl_lov[ix,:],ds.periods,color=color_lov,ls='-',label='Love')
         ax.semilogy(ds.ampl_ray_h[ix,:],ds.periods,color=color_ray,ls='--',label='Ray H')
         ax.semilogy(ds.ampl_ray_v[ix,:],ds.periods,color=color_ray,ls='-',label='Ray V')
-        ax.set_xlim(.9,2)
+        ax.set_xlim(0,2)
         plt.gca().invert_yaxis()
         ax.set_ylabel('Periods [s]')
+        # ax.set_xlabel(f'Site term at ind:{ix}')
         ax.set_xlabel('Amplification')
         ax.grid(which='both')
         ax.legend()
@@ -914,6 +943,9 @@ class SurfaceWave1DAnalyzer:
         pd = PhaseDispersion(thk, vp, vs, rho)
         ef = EigenFunction(thk, vp, vs, rho)
         ell = Ellipticity(thk, vp, vs, rho) if wave == "rayleigh" else None
+        thk = gd.thickness
+        depth = np.cumsum(thk) - thk/2
+        rho = gd.density
 
         if self.resample_dz_km:
             for operator in (gd, pd, ef):
@@ -921,6 +953,7 @@ class SurfaceWave1DAnalyzer:
             if ell is not None:
                 ell.resample(self.resample_dz_km)
             thk = gd.thickness
+            depth = np.cumsum(thk) - thk/2
             rho = gd.density
 
         try:
@@ -952,8 +985,10 @@ class SurfaceWave1DAnalyzer:
             for i, period in enumerate(periods):
                 try:
                     eigen = ef(period, mode=0, wave="rayleigh")
-                    rho_z = self._rho_at_depths(eigen.depth, thk, rho)
-                    integral[i] = self._integrate(rho_z * (eigen.ur ** 2 + eigen.uz ** 2), eigen.depth)
+                    try:
+                        integral[i] = float(np.trapezoid(rho*1E+3 * (eigen.ur ** 2 + eigen.uz ** 2), depth*1E+3))
+                    except AttributeError:  # pragma: no cover
+                        integral[i] = float(np.trapz(rho*1E+3 * (eigen.ur ** 2 + eigen.uz ** 2), depth*1E+3))
                     surface_horizontal[i] = eigen.ur[0]
                     surface_vertical[i] = eigen.uz[0]
                 except DispersionError:
@@ -974,8 +1009,10 @@ class SurfaceWave1DAnalyzer:
         for i, period in enumerate(periods):
             try:
                 eigen = ef(period, mode=0, wave="love")
-                rho_z = self._rho_at_depths(eigen.depth, thk, rho)
-                integral[i] = self._integrate(rho_z * eigen.uu ** 2, eigen.depth)
+                try:
+                    integral[i] = float(np.trapezoid(rho*1E+3 * eigen.uu ** 2, depth*1E+3))
+                except AttributeError:  # pragma: no cover
+                    integral[i] = float(np.trapz(rho*1E+3 * eigen.uu ** 2, depth*1E+3))
                 surface_transverse[i] = eigen.uu[0]
             except DispersionError:
                 pass
@@ -993,14 +1030,14 @@ class SurfaceWave1DAnalyzer:
         site_amp = self._surface_component(site, component)
         ref_amp = self._surface_component(reference, component)
         with np.errstate(divide="ignore", invalid="ignore"):
-            tf = ref_amp / site_amp * np.sqrt(site.group_velocity * site.integral / (reference.group_velocity * reference.integral))
+            tf = site_amp / ref_amp  * np.sqrt(reference.group_velocity * reference.integral / (site.group_velocity * site.integral))
         tf[~np.isfinite(tf)] = np.nan
         return tf
 
     def site_term(self, modal: ModalResult, *, component: str) -> np.ndarray:
         amp = self._surface_component(modal, component)
         with np.errstate(divide="ignore", invalid="ignore"):
-            site_term = amp / np.sqrt(modal.integral)
+            site_term = amp / np.sqrt(modal.integral*modal.group_velocity*1E+3)
         site_term[~np.isfinite(site_term)] = np.nan
         return site_term
 
@@ -1055,18 +1092,6 @@ class SurfaceWave1DAnalyzer:
             return modal.surface_transverse
         raise ValueError(f"Unknown component: {component}")
 
-    @staticmethod
-    def _rho_at_depths(depth_km: np.ndarray, thickness_km: np.ndarray, rho_gcc: np.ndarray) -> np.ndarray:
-        cumulative = np.concatenate([[0.0], np.cumsum(thickness_km)])
-        idx = np.clip(np.searchsorted(cumulative, np.asarray(depth_km, float), side="right") - 1, 0, len(rho_gcc) - 1)
-        return np.asarray(rho_gcc, float)[idx]
-
-    @staticmethod
-    def _integrate(values: np.ndarray, depth: np.ndarray) -> float:
-        try:
-            return float(np.trapezoid(values, depth))
-        except AttributeError:  # pragma: no cover
-            return float(np.trapz(values, depth))
 
     def _nan_modal_result(self, wave: str) -> ModalResult:
         nan = np.full(self.periods.size, np.nan, float)
