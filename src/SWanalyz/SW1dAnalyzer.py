@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import glob
+import tqdm
 import os
 import matplotlib.pyplot as plt
 
@@ -13,6 +14,8 @@ import hashlib
 import numpy as np
 import pandas as pd
 import xarray as xr
+from scipy.sparse import lil_matrix,eye
+from scipy.sparse.linalg import lsqr
 from disba_modified import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity, AmplitudeSensitivity
 
 try:
@@ -444,17 +447,19 @@ class Specfem2DSection:
         arriv_time_g = list()
         arriv_time_p = list()
         st.pos_sta
-        for i in range(nx):
+        
+        x_receivers = st.pos_sta['x'].values
+        y_receivers = np.zeros_like(x_receivers)
+        receivers = [x_receivers,y_receivers]
+        source = [st.xsource,0]
+
+        for i in tqdm.tqdm(range(nx)):
             try:
                 attrs_list.append(st.compute_SW_attrs(2*i,2*i+1,ds_apparent,**kwargs))
+                attrs_list[-1]['UX'] = self._path_vel2loc_vel(receivers,source,attrs_list[-1]['UX'])
+                attrs_list[-1]['cX'] = self._path_vel2loc_vel(receivers,source,attrs_list[-1]['cX'])
             except ZeroDivisionError:
                 attrs_list.append('Error')
-            # Compute local velocity from velocity integrated on the complete path
-            arriv_time_g.append(st[2*i].stats.distance/attrs_list[-1]['UX'])
-            arriv_time_p.append(st[2*i].stats.distance/attrs_list[-1]['cX'])
-            if i and st[2*i].stats.distance != distances[0]:
-                attrs_list[-1]['UX'] = (distances[i] - distances[i-1]) / (arriv_time_g[-1] - arriv_time_g[-2])
-                attrs_list[-1]['cX'] = (distances[i] - distances[i-1]) / (arriv_time_p[-1] - arriv_time_p[-2])
 
         nT = st[0].ftanparam.nfout2_2
         periods = attrs_list[0]["perX"]
@@ -529,6 +534,66 @@ class Specfem2DSection:
         ds2['x'] = ds2.x - ds1.attrs['xsource']
         self.xr_merged = xr.merge([ds1,ds2])
         return self.xr_merged
+    
+    @staticmethod
+    def _ray_trace_lengths(src, rec, x_edges, y_edges, n_samples=1000):
+        """
+        Approximate ray-cell intersection lengths by sampling points along a straight ray.
+        """
+
+        x0, y0 = src
+        x1, y1 = rec
+        xs = np.linspace(x0, x1, n_samples)
+        ys = np.linspace(y0, y1, n_samples)
+        total_length = np.hypot(x1 - x0, y1 - y0)
+        dl = total_length / (n_samples - 1)
+
+        nx = len(x_edges) - 1
+        ny = len(y_edges) - 1
+        n_cells = nx * ny
+        lengths = np.zeros(n_cells)
+
+        for x, y in zip(xs, ys):
+            ix = np.searchsorted(x_edges, x) - 1
+            iy = np.searchsorted(y_edges, y) - 1
+            if 0 <= ix < nx and 0 <= iy < ny:
+                cell_id = iy * nx + ix
+                lengths[cell_id] += dl
+        return lengths
+    
+    def _path_vel2loc_vel(self,receivers,source,Vavg,lambda_reg = 0.2):
+        receivers = np.array(receivers).T
+        source = np.array(source)
+
+        distances = np.linalg.norm(receivers - source, axis=1)
+        travel_times = distances / Vavg
+        
+        x_edges = np.hstack((source[0],receivers[0,:]))
+        y_edges = [-1,1]
+
+        nx = len(x_edges) - 1
+        ny = len(y_edges) - 1
+        n_cells = nx * ny
+        n_rays = len(receivers)
+
+        G = lil_matrix((n_rays, n_cells))
+
+        for i, rec in enumerate(receivers):
+            G[i, :] = self._ray_trace_lengths(source, rec, x_edges, y_edges)
+
+        G = G.tocsr()
+
+        # -----------------------------
+        # Regularized inversion
+        # -----------------------------
+        # Damping toward smooth/simple model
+        A = G.T @ G + lambda_reg**2 * eye(n_cells)
+        b = G.T @ travel_times
+
+        s_est = lsqr(A, b)[0]      # slowness, s/m
+        v_est = 1.0 / s_est        # velocity, m/s
+
+        return v_est.reshape(ny, nx).squeeze()
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results
@@ -798,10 +863,13 @@ class Specfem2DSection:
                 ("velocity_s", "seagreen", "Vs"),
                 ("density", "lightseagreen", "Rho"),
             ):
-            result = amplitude(period,mode=0,component=2,parameter=parameter)
-            values = getattr(result, "kernel", None)
-            values = np.asarray(values, float)
-            ax.plot(values/thk, depth_km, color=color, label=label)
+            try:
+                result = amplitude(period,mode=0,component=2,parameter=parameter)
+                values = getattr(result, "kernel", None)
+                values = np.asarray(values, float)
+                ax.plot(values/thk, depth_km, color=color, label=label)
+            except DispersionError:
+                break
 
         ax.set_title(f'Love Amplitude T={period:g}s')
         ax.set_xlabel("Sensitivity")
@@ -825,11 +893,11 @@ class Specfem2DSection:
         ax_rho.plot(rho, depth_km, color='lightseagreen', ls='-')
         ax_rho.set_xlabel('Density [g/cm3]', color='lightseagreen')
         ax_rho.tick_params(axis='x', colors='lightseagreen')
-        ax_rho.set_xlim(left=0)
+        ax_rho.set_xlim((0,4))
         ax.invert_yaxis()
         ax.legend()
         ax.set_ylim(5,0)
-        ax.set_xlim(1.5,3)
+        ax.set_xlim(1.5,6)
         ax.grid(which='both')
 
         fig.savefig(outfile+'.png',dpi=500)
