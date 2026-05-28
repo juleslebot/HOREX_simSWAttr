@@ -33,7 +33,7 @@ parser.add_argument("--output_root", help="Path to save figures and netcdf",
 args = parser.parse_args()
 
 # Open files and create python object
-sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resample=True)
+sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resampleX=True)
 analyzer = swamp.SurfaceWave1DAnalyzer(periods=np.logspace(np.log10(args.tmin),np.log10(args.tmax),args.nbt),resample_dz_km=.1)
 
 # Create and save netcdf

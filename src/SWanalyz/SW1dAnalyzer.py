@@ -16,6 +16,7 @@ import pandas as pd
 import xarray as xr
 from scipy.sparse import lil_matrix,eye
 from scipy.sparse.linalg import lsqr
+from scipy.interpolate import CubicSpline
 from disba_modified import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity, AmplitudeSensitivity
 
 try:
@@ -81,8 +82,9 @@ class Specfem2DSection:
         surface_elevation_m: np.ndarray,
         x_m: np.ndarray,
         run_name: str,
-        resample: bool= True,
-        dz:int=100,
+        resampleX: bool= True,
+        resampleZ: bool= False,
+        dz: int=100,
     ):
         self.run_name = run_name
         self.vp_mps = np.asarray(vp_mps, float)
@@ -103,13 +105,14 @@ class Specfem2DSection:
         if self.vp_mps.shape[2] != self.depth_m.size:
             raise ValueError("depth grid size does not match cube shape")
         
-        if resample:
-            self._downsample()
-            self._resample2regular(dz=dz)
+        if resampleX:
+            self._resampleX()
+        if resampleZ:
+                self._resample2regular(dz=dz)
         pass
 
     @classmethod
-    def from_specfem_proc_files(cls, run_name:str, resample=True) -> "Specfem2DSection":
+    def from_specfem_proc_files(cls, run_name:str, resampleX=True) -> "Specfem2DSection":
         """
         Build a depth-referenced section from SPECFEM2D proc*_rho_vp_vs.dat files.
 
@@ -156,7 +159,7 @@ class Specfem2DSection:
             surface_elevation_m=surface_elevation,
             x_m=x_grid,
             run_name=run_name,
-            resample=resample,
+            resampleX=resampleX,
         )
 
     @staticmethod
@@ -229,6 +232,22 @@ class Specfem2DSection:
 
         return LayeredModel(thickness_km, vp_kms, vs_kms, rho_gcc)
 
+    def _resampleX(self,base_dir="~/run_specfem2d"):
+            base_dir = os.path.expanduser(os.path.join(base_dir, self.run_name))
+            output_dir = os.path.join(base_dir, "OUTPUT_FILES")
+            station_path = os.path.join(output_dir, "output_list_stations.txt")
+            self.pos_sta = pd.read_csv(station_path, sep=r"\s+", names=("name", "network", "x", "z"))
+
+            indx = list()
+            for i,x in enumerate(self.pos_sta.x):
+                indx.append(np.searchsorted(self.x_m,x))
+            self.vp_mps = self.vp_mps[indx,:,:]
+            self.vs_mps = self.vs_mps[indx,:,:]
+            self.rho_kgm3 = self.rho_kgm3[indx,:,:]
+            self.surface_elevation_m = self.surface_elevation_m[indx]
+            self.x_m = self.pos_sta.x
+            pass
+
     def _downsample(self,base_dir="~/run_specfem2d"):
         base_dir = os.path.expanduser(os.path.join(base_dir, self.run_name))
         output_dir = os.path.join(base_dir, "OUTPUT_FILES")
@@ -254,7 +273,7 @@ class Specfem2DSection:
         self.x_m = self.pos_sta.x # self.x_m[indx]
         pass
 
-    def _resample2regular(self,dz=100):
+    def _resampleZ(self,dz=100):
         new_depth_m = np.arange(self.depth_m[0],self.depth_m[-1],-dz)
         new_vp_mps = np.full((self.vp_mps.shape[0],self.vp_mps.shape[1],len(new_depth_m)), np.nan)
         new_vs_mps = np.full_like(new_vp_mps, np.nan)
@@ -334,7 +353,7 @@ class Specfem2DSection:
         unique_cols, mapping = self.find_unique_columns()
         results_unique = {}
         # Compute only unique ones
-        for (ix, iy) in unique_cols:
+        for (ix, iy) in tqdm.tqdm(unique_cols):
             model = self.build_layered_model(ix,iy)
             results_unique[(ix, iy)] = analyzer.analyze_column(model,reference_rayleigh=refR,reference_love=refL)
 
@@ -423,7 +442,7 @@ class Specfem2DSection:
         self.xr_results = ds
         return ds
     
-    def attach_observation(self,st,refX,**kwargs):
+    def attach_observation(self,st,refX,n_periods=50,**kwargs):
         nx = len(st)//2
         distances = np.empty(nx, dtype=float)
         for i in range(nx):
@@ -444,28 +463,61 @@ class Specfem2DSection:
 
         attrs_list = list()
         distances = distances.tolist()
-        arriv_time_g = list()
-        arriv_time_p = list()
-        st.pos_sta
+        periodX_obs = list()
+        periodZ_obs = list()
         
         x_receivers = st.pos_sta['x'].values
         y_receivers = np.zeros_like(x_receivers)
-        receivers = [x_receivers,y_receivers]
+        receivers = np.array([x_receivers,y_receivers])
         source = [st.xsource,0]
 
-        for i in tqdm.tqdm(range(nx)):
+        for i in range(nx):
             try:
                 attrs_list.append(st.compute_SW_attrs(2*i,2*i+1,ds_apparent,**kwargs))
-                attrs_list[-1]['UX'] = self._path_vel2loc_vel(receivers,source,attrs_list[-1]['UX'])
-                attrs_list[-1]['cX'] = self._path_vel2loc_vel(receivers,source,attrs_list[-1]['cX'])
+                periodX_obs.append(attrs_list[-1]['perX'])
+                periodZ_obs.append(attrs_list[-1]['perZ'])
             except ZeroDivisionError:
-                attrs_list.append('Error')
+                nanX = np.full_like(attrs_list[0]['UX'],np.nan)
+                nanZ = np.full_like(attrs_list[0]['UZ'],np.nan)
+                attrs_list.append({"perX":nanX,"cX":nanX,"UX":nanX,"AX":nanX,"perZ":nanZ,"cZ":nanZ,"UZ":nanZ,"AZ":nanZ,"ell":nanX})
+                periodX_obs.append(nanX)
+                periodZ_obs.append(nanZ)
+
+        min_period = np.nanmin([p[0] for p in periodX_obs])
+        max_period = np.nanmax([p[-1] for p in periodX_obs])
+        periods = np.linspace(min_period,max_period,n_periods)
+        for i in range(nx):
+            for key in attrs_list[-1].keys():
+                if np.isnan(np.sum(attrs_list[i][key])):
+                    continue
+                elif key[-1]=='X':
+                    ind = np.argsort(periodX_obs[i])
+                    attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+                elif key[-1]=='Z':
+                    ind = np.argsort(periodZ_obs[i])
+                    attrs_list[i][key] = CubicSpline(periodZ_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+                    print(periodZ_obs[i][ind])
+                elif key=='ell':
+                    
+                    ind = np.argsort(periodX_obs[i])
+                    attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+
+        U_app = np.array([attrs_list[i]['UX'] for i in range(nx)])
+        c_app = np.array([attrs_list[i]['cX'] for i in range(nx)])
+        no_measure = np.isnan(U_app[:,0])
+        U_app = U_app[~no_measure,:]
+        c_app = c_app[~no_measure,:]
+
+        U_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,U_app,ref_slowness= None)
+        c_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,c_app,ref_slowness= None)
 
         nT = st[0].ftanparam.nfout2_2
         periods = attrs_list[0]["perX"]
 
         cphvel = np.full((nx, nT),np.nan)
         grpvel = np.full((nx, nT),np.nan)
+        cphvel_app = np.full((nx, nT),np.nan)
+        grpvel_app = np.full((nx, nT),np.nan)
         ampltX = np.full((nx, nT),np.nan)
         ampltZ = np.full((nx, nT),np.nan)
         ampliX = np.full((nx, nT),np.nan)
@@ -476,19 +528,24 @@ class Specfem2DSection:
             refAZ = attrs_list[refX]['AZ']
         except IndexError:
             raise IndexError(f'No station at index {refX}. Please choose another value for refX and try again.')
+        ii = 0
         for i in range(nx):
-            if attrs_list[i] == 'Error':
+            if np.isnan(np.sum(attrs_list[i]['perX'])):
                 continue
-            cphvel[i,:] = attrs_list[i]['cX']
-            grpvel[i,:] = attrs_list[i]['UX']
+            cphvel[i,:] = c_loc[ii]
+            grpvel[i,:] = U_loc[ii]
+            cphvel_app[i,:] = attrs_list[i]['cX']
+            grpvel_app[i,:] = attrs_list[i]['UX']
             ampltX[i,:] = attrs_list[i]['AX']
             ampltZ[i,:] = attrs_list[i]['AZ']
             ampliX[i,:] = attrs_list[i]['AX']/refAX
             ampliZ[i,:] = attrs_list[i]['AZ']/refAZ
             ellipt[i,:] = attrs_list[i]['ell']
-
+            ii += 1
         c_ray = xr.DataArray(cphvel,{'x':distances,"periods":periods},("x","periods"))
         U_ray = xr.DataArray(grpvel,{'x':distances,"periods":periods},("x","periods"))
+        c_ray_app = xr.DataArray(cphvel_app,{'x':distances,"periods":periods},("x","periods"))
+        U_ray_app = xr.DataArray(grpvel_app,{'x':distances,"periods":periods},("x","periods"))
         Amplt_ray_horz = xr.DataArray(ampltX,{'x':distances,"periods":periods},("x","periods"))
         Amplt_ray_vert = xr.DataArray(ampltZ,{'x':distances,"periods":periods},("x","periods"))
         ampl_ray_h = xr.DataArray(ampliX,{'x':distances,"periods":periods},("x","periods"))
@@ -500,6 +557,8 @@ class Specfem2DSection:
         ds = xr.Dataset({
             "c_ray":c_ray,
             "U_ray":U_ray,
+            "c_ray_app":c_ray_app,
+            "U_ray_app":U_ray_app,
             "S_ray_horz":Amplt_ray_horz,
             "S_ray_vert":Amplt_ray_vert,
             "ampl_ray_h":ampl_ray_h,
@@ -510,17 +569,23 @@ class Specfem2DSection:
         self.xr_observed = ds
         return ds
     
+    @staticmethod
+    def water_level(x,epsilon=.01):
+        level = x < epsilon * np.max(x)
+        x[level] = epsilon * np.max(x)
+        return x
+    
     def attach_predictions(self,path_nc):
         ds = xr.open_dataset(path_nc,engine='netcdf4')
         self.xr_results = ds
         pass
 
     def compare_obs_pred(self):
-        refX = self.xr_observed.attrs['ref_site_indexX']
         try: self.xr_observed
         except: 
             print(f'self.xr_observed not defined, which means no observation data have been given. Make sure you have follow the proper steps. Concider running self.attach_observation().')
             raise AttributeError()
+        refX = self.xr_observed.attrs['ref_site_indexX']
         a = SurfaceWave1DAnalyzer(periods=self.xr_observed.periods.values)
         ds_pred = self.apply_analyser(a,ref_ix=refX,ref_iy=0,run_name=self.run_name)
         dict_obs = dict()
@@ -561,14 +626,15 @@ class Specfem2DSection:
                 lengths[cell_id] += dl
         return lengths
     
-    def _path_vel2loc_vel(self,receivers,source,Vavg,lambda_reg = 0.2):
+    def _path_vel2loc_vel(self,receivers,source,Vavg,lambda_reg = 0.2,ref_slowness=None):
+
         receivers = np.array(receivers).T
         source = np.array(source)
 
-        distances = np.linalg.norm(receivers - source, axis=1)
+        distances = np.linalg.norm(receivers - source, axis=1).reshape((receivers.shape[0],1))
         travel_times = distances / Vavg
         
-        x_edges = np.hstack((source[0],receivers[0,:]))
+        x_edges = np.hstack((source[0],receivers[:,0]))
         y_edges = [-1,1]
 
         nx = len(x_edges) - 1
@@ -588,12 +654,12 @@ class Specfem2DSection:
         # -----------------------------
         # Damping toward smooth/simple model
         A = G.T @ G + lambda_reg**2 * eye(n_cells)
-        b = G.T @ travel_times
-
-        s_est = lsqr(A, b)[0]      # slowness, s/m
+        b = [G.T @ travel_times[:,i] for i in range(Vavg.shape[1])]
+        # Loop on frequencies
+        s_est = map(lambda x: lsqr(A, x)[0],b)      # slowness, s/m
+        s_est = np.array([s for s in s_est]).T
         v_est = 1.0 / s_est        # velocity, m/s
-
-        return v_est.reshape(ny, nx).squeeze()
+        return v_est#.reshape(ny, nx).squeeze()
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results
@@ -756,7 +822,7 @@ class Specfem2DSection:
         fig.savefig(outfile+'.png',dpi=500)
         fig.savefig(outfile+'.pdf',dpi=500)
 
-    def plot_sensitivity_period(self,period,ix,output_format = '/Users/mantle8/run_specfem2d/{}/SWAMP/'):
+    def plot_sensitivity_period(self,period,ix,output_format = '/Users/mantle8/run_specfem2d/{}/'):
         ds = self.xr_results
         run_name = ds.attrs['run_name']
         outfile = f"{output_format.format(run_name)}sensitivity_T{period:g}_ix{ix:04d}"
@@ -903,12 +969,90 @@ class Specfem2DSection:
         fig.savefig(outfile+'.png',dpi=500)
         fig.savefig(outfile+'.pdf',dpi=500)
 
-    def plot_observation_anomaly():
-        '''
-        Plot disba results and observed results
-        make the comparison between both
-        '''
+    def plot_site_terms(self,indexs = (0,10,20,30,40,50,59),output_format = '/Users/mantle8/run_specfem2d/{}/'):
+        dss = self.xr_observed
+        ds = self.xr_results
+        run_name = ds.attrs['run_name']
+        outfile = f"{output_format.format(run_name)}site_terms_vs_period"
+        fig,axs = plt.subplots(2,sharex=True)
+        dss = self.xr_observed
+        ds = self.xr_results
+        for ind in indexs:
+            # if ind < 30: color = 'blue'
+            # else: color = 'orange'
+            color = 'orange'
+            axs[0].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).S_ray_vert,c=color,s=2,)#label=f'{ind}')
+            axs[1].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).S_ray_horz,c=color,s=2,)#label=f'{ind}')
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=0).S_ray_vert,label='hard rock')
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=59).S_ray_vert,label='bassin')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=0).S_ray_horz,label='hard rock')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=59).S_ray_horz,label='bassin')
+        for ax in axs:
+            ax.set_ylim(-2e-6,2E-5)
+            ax.set_xlim(0,1.5)
+            ax.legend()
+        axs[0].set_ylabel('Vertical Site term')
+        axs[-1].set_ylabel('Horizontal Site term')
+        axs[-1].set_xlabel('Period (s)')
+        fig.savefig(outfile+'.png',dpi=500)
+        fig.savefig(outfile+'.pdf',dpi=500)
+        return fig,axs
 
+    def plot_amplifications(self,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+        dss = self.xr_observed
+        ds = self.xr_results
+        run_name = ds.attrs['run_name']
+        outfile = f"{output_format.format(run_name)}amplification_vs_period"
+        fig,axs = plt.subplots(2)
+        for ind in (0,10,20,30,40,50,59):
+            # if ind < 30: color = 'blue'
+            # else: color = 'orange'
+            color = 'orange'
+            axs[0].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).ampl_ray_v,c=color,s=5,)#label=f'{ind}',)
+            axs[1].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).ampl_ray_h,c=color,s=5,)#marker='^',label=f'{ind}',)
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=0).TR_vert,label='hard rock')
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=59).TR_vert,label='Bassin')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=0).TR_horz,label='hard rock')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=59).TR_horz,label='bassin')
+        for ax in axs:
+            ax.set_ylim(0.8,2)
+            ax.set_xlim(0,1.5)
+            ax.legend()
+        axs[0].set_ylabel('Vertical amplification')
+        axs[-1].set_ylabel('Horizontal amplification')
+        axs[-1].set_xlabel('Period (s)')
+        fig.savefig(outfile+'.png',dpi=500)
+        fig.savefig(outfile+'.pdf',dpi=500)
+        return fig,axs
+
+    def plot_amplitude_section(self,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+        dsss = self.xr_merged
+        run_name = self.run_name
+        outfile = f"{output_format.format(run_name)}amplification_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        fig,axs = plt.subplots(ncols=3,figsize=(12,4))
+        fig.suptitle(f'Amplification in respect to ref site at x= {self.x_m[dsss.attrs["ref_site_indexX"]]:1.0f}m')
+        axs[0].set_title('Observed')
+        cm = axs[0].pcolormesh(dsss.x,dsss.periods,dsss.ampl_ray_v_obs.values.T,cmap='bwr',vmin=0,vmax=2)
+        axs[0].set_xlabel('X (m)')
+        axs[0].set_ylabel('Period (sec)')
+        fig.colorbar(cm,label='ampli')
+        axs[0].invert_yaxis()
+
+        axs[1].set_title('Predicted')
+        cm = axs[1].pcolormesh(dsss.x,dsss.periods,dsss.ampl_ray_v_pred.values.T,cmap='bwr',vmin=0,vmax=2)
+        axs[1].set_xlabel('X (m)')
+        axs[1].set_ylabel('Period (sec)')
+        fig.colorbar(cm,label='ampli')
+        axs[1].invert_yaxis()
+
+        axs[2].set_title('Obs - pred')
+        cm = axs[2].pcolormesh(dsss.x,dsss.periods,dsss.ampl_ray_v_obs.values.T-dsss.ampl_ray_v_pred.values.T,cmap='PRGn',vmin=-1,vmax=1)
+        axs[2].set_xlabel('X (m)')
+        axs[2].set_ylabel('Period (sec)')
+        fig.colorbar(cm,label='Diff')
+        axs[2].invert_yaxis()
+        fig.savefig(outfile+'.png',dpi=500)
+        fig.savefig(outfile+'.pdf',dpi=500)
 
 class SurfaceWave1DAnalyzer:
     """Compute 1-D semi-analytical Rayleigh and Love responses with DISBA."""

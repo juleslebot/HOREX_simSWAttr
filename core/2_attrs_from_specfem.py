@@ -35,18 +35,26 @@ args = parser.parse_args()
 # Open files and create python object
 path_nc = f'{args.output_root}/{args.n}/dispertion_pred_refx{args.refx}.netcdf'
 st = stream_synth(run_name=args.n,component=args.channel)
-sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resample=True)
+sect = swamp.Specfem2DSection.from_specfem_proc_files(args.n,resampleX=True)
 sect.attach_predictions(path_nc) # function has to be written
 
 # Create and save netcdf
 _ = sect.attach_observation(st,args.refx,nfin=args.nbgauss)
 ds = sect.compare_obs_pred()
-ds.to_netcdf(f'{args.output_root}/{args.n}/dispertion_obs_refx{args.refx}.netcdf')
+# ds.to_netcdf(f'{args.output_root}/{args.n}/dispertion_obs_refx{args.refx}.netcdf')
+dsss = sect.compare_obs_pred()
+dsss.to_netcdf(f'{args.output_root}/{args.n}/dispertion_refx{args.refx}.netcdf')
 
 # Make some plots
+st.plot_section_raw(scale=1E+6,show_plot=False)
+st.plot_section_propagation(normalise='trace',scale=1,show_plot=False)
 if args.indplot:
     for ind in args.indplot:
-        st.plot_c_branches(ind,-2000,2000,500)
+        # st.plot_c_branches(ind,-2000,2000,500)
         st[ind].plotftan(plotflag=0)
         st.plot_ellipt(2*ind//2,2*ind//2+1,sect.xr_results,t_start=args.tstart,t_end=args.tend)
         st.plot_attrs(2*ind//2,2*ind//2+1,sect.xr_results)
+
+sect.plot_site_terms()
+sect.plot_amplifications()
+sect.plot_amplitude_section()

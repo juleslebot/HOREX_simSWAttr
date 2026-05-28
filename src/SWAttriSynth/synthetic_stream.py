@@ -340,6 +340,12 @@ class stream_synth(obs.Stream):
         # _,interX,interZ = np.intersect1d(AX,AZ,return_indices=True)
         
         return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
+    
+    @staticmethod
+    def water_level(x,epsilon=.01):
+        level = x < epsilon * np.max(x)
+        x[level] = epsilon * np.max(x)
+        return x
 
     def select(self, network=None, station=None, location=None, channel=None,
                sampling_rate=None, npts=None, component=None, id=None,
@@ -725,7 +731,7 @@ class stream_synth(obs.Stream):
             return fig, axs
         
     def plot_attrs(self,indX,indZ,ds):
-        ind_xr = np.searchsorted(ds.x.values,self[-2].stats.distance + self.xsource)
+        ind_xr = np.searchsorted(ds.x.values,self[indX].stats.distance + self.xsource)
         fig, ax = plt.subplots(figsize=(8,4))
         fig.subplots_adjust(right=0.75)
 
@@ -739,8 +745,8 @@ class stream_synth(obs.Stream):
             attrs['perX'],attrs['cX'],
             '+r', ms=6,mew=1.5,label='c',)
         if indX < 0: indX = len(self) - indX
-        ax.plot(ds.U_ray.periods,ds.U_ray.isel(x=ind_xr).values,'b-')
-        ax.plot(ds.c_ray.periods,ds.c_ray.isel(x=ind_xr).values,'r-')
+        ax.plot(ds.U_ray_app.periods,ds.U_ray_app.isel(x=ind_xr).values,'b-')
+        ax.plot(ds.c_ray_app.periods,ds.c_ray_app.isel(x=ind_xr).values,'r-')
 
         ax.legend()
         ax.set_ylim(1,3)
