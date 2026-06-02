@@ -320,6 +320,7 @@ class stream_synth(obs.Stream):
 
     def compute_SW_attrs(self,ind_trX,ind_trZ,ds,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
         predV = np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=ind_trX//2).values)).T
+        predV = predV[~np.isnan(predV[:,1]),:]
         fpX = self._make_aftan(ind_trX,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
         fpZ = self._make_aftan(ind_trZ,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
       
@@ -484,7 +485,7 @@ class stream_synth(obs.Stream):
         else:
             return fig, axs
 
-    def plot_section_propagation(self, scale=1, normalise='stream', show_plot=True, save=True,ref_ind=None,indimg=0):
+    def plot_section_propagation(self, scale=1, normalise='stream', show_plot=True, save=True,ref_ind=None,indimg=0,xlim=None,ylim=None):
         fig, axs = plt.subplots(nrows=2, ncols=1, sharex=True, figsize=(12, 8))
         ax = axs[0]
         ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
@@ -515,6 +516,8 @@ class stream_synth(obs.Stream):
         valid_hz = self.simulation_frequency_validity
         title_suffix = f"{valid_hz:.2f} Hz" if np.isfinite(valid_hz) else 'unknown frequency'
         ax.set_title(f'Raw synthetic data\nSimulation valid up to: {title_suffix}')
+        if ylim:
+            ax.set_ylim(*ylim)
 
         ax = axs[1]
         if self.imgs_path:
@@ -522,6 +525,8 @@ class stream_synth(obs.Stream):
             ax.imshow(img, extent=(self.xmin / 1000, self.xmax / 1000, 0, self.height*1.05 / 1000), aspect='auto')
             ax.set_ylim(self.height / 1000 - 5, self.height / 1000)
         ax.set_ylabel('Z [km]')
+        if xlim:
+            ax.set_xlim(*xlim)
         if save:
             fig.savefig(f"{self.base_dir}/tmp_traces_vert.jpg")
         if show_plot:
@@ -547,34 +552,10 @@ class stream_synth(obs.Stream):
     def plot_comp_w_pyprop(self,st_ref,ds,sect,N_wf=10,tmin=0,tmax=20,freqmin=2,freqmax=10,indimg=5,ref_ind=10,scale=1,
                            xmin=-45,xmax=-20,zmin=25,zmax=31, z_annot=(27,30),x_annot=-34,
                            save=True, show_plot=True, **kwargs):
-        fig = plt.figure(figsize=(12, 8))
-        axs = list()
-        axs.append(fig.add_subplot(2,2,1))
-        axs.append(fig.add_subplot(2,2,3,sharex=axs[0]))
-        axs.append(fig.add_subplot(3,2,2))
-        axs.append(fig.add_subplot(3,2,4,sharex=axs[2]))
-        axs.append(fig.add_subplot(3,2,6))
+        fig,axs = plt.subplots(nrows=1,ncols=2,figsize=(12,6))
 
         ax = axs[0]
-        img = np.asarray(PImage.open(self.imgs_path[indimg]))
-        ax.imshow(img, extent=(self.xmin / 1000, self.xmax / 1000, 0, self.height*1.05 / 1000), aspect='auto')
-        time_frame = self.simulation_dt * indimg
-        ax.annotate(f'{time_frame:.02f}s',(-22,30.5))
-
-        model_ref = sect.build_layered_model(0,0)
-        ax.annotate(f'rho: {np.unique(model_ref.rho_gcc)[0]*1000} kg/m3\nvp: {np.unique(model_ref.vp_kms)[0]} km/s\nvs: {np.unique(model_ref.vs_kms)[0]} km/s',(x_annot,z_annot[1]),color='k')
-        ax.annotate(f'rho: {np.unique(model_ref.rho_gcc)[1]*1000} kg/m3\nvp: {np.unique(model_ref.vp_kms)[1]} km/s\nvs: {np.unique(model_ref.vs_kms)[1]} km/s',(x_annot,z_annot[0]),color='w')
-  
-        #   Vp, Vs, rho of the layers
-
-        ax.set_ylabel('Z [km]')
-        ax.scatter(self.pos_sta['x'].values/1000,self.pos_sta['z'].values/1000,zorder=100,marker='^',s=250,c='g')
-        ax.scatter(self.pos_sta['x'][ref_ind]/1000,self.pos_sta['z'][ref_ind]/1000,zorder=100,marker='^',s=250,c='r')
-        ax.scatter(self.xsource/1000,self.zsource/1000,zorder=100,marker='*',s=250,c='r')
-        ax.set_xlim(xmin,xmax)
-        ax.set_ylim(zmin,zmax)
-
-        ax = axs[1]
+        
         ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
         traces = [tr.copy().filter(type='bandpass',freqmin=freqmin,freqmax=freqmax) for tr in self]
         for i in range(len(traces)):  traces[i].data /= np.max(traces[i].data)
@@ -614,26 +595,14 @@ class stream_synth(obs.Stream):
         ax.set_ylim(tmin,tmax)
 
         tr = self[ref_ind].copy()
-        ax = axs[3]
-        ax.set_xlim(tmin,tmax)
-
-        frq_vect = np.logspace(np.log10(freqmin),np.log10(freqmax),75)
-        tr = ftan_synth(tr,decim=1,sec_pad_before=0, sec_pad_after=0)
-        tr.compute_ftan(frq_vect,multipro=None)
-
-        pc = ax.pcolormesh(tr.t, tr.frequency_bands, tr.ftan_envelope, shading='auto', cmap='cividis')
-        # fig.colorbar(pc,label='Envelope amplitude',ax=ax)
-        ax.set_xlabel('Time [s]')
-        ax.set_ylabel('Frequency [Hz]')
-        # ax.set_yscale('log')
-
-        ax = axs[4]
+        
+        ax = axs[1]
         tr = self[ref_ind].copy()#.filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
         tr.data = tr.data.astype(np.float32)
 
         tr.aftan(
             pmf = True,
-            piover4 = 0,
+            piover4 = 2,
             vmin = 2.15,
             vmax= 3,
             tmin = .05,
@@ -665,7 +634,7 @@ class stream_synth(obs.Stream):
             nfin=28,
             npoints=100, 
             predV= np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=0).values)).T,
-            piover4 = 0.0,) #3
+            piover4 = 2.0,) #3
      
         fp = tr.ftanparam
         fp_r = tr_r.ftanparam
@@ -707,21 +676,9 @@ class stream_synth(obs.Stream):
         source_db = 10*np.log10(source_time_func(2*np.pi*ds.c_ray.periods))
         site_db = ds.S_ray_vert.isel(x=0).values
         ax.plot(ds.c_ray.periods,-1*(source_db+site_db),'g-')
-        ax.vlines([1/freqmin,1/freqmax],ymin=ax.get_ylim()[0],ymax=ax.get_ylim()[1],colors='k')
         # ax.plot(ds.c_ray.periods,100*site_db,'g-.',label='Site term for Vert Ray')
         ax.set_ylabel('Amplitude (dB)',color='g')
 
-        ax = axs[2]
-        cc = obscc.correlate(tr,tr_pp,shift=round(2*tr.stats.sampling_rate))
-        shift, value = obscc.xcorr_max(cc)
-        tr_pp.times()-shift
-        # tr_mpf =
-        ax.plot(tr.times(),tr.data,'k-',lw=.5)
-        ax.set_ylim(-np.abs(tr.data).max()*1.01,np.abs(tr.data).max()*1.01)
-
-        ax = ax.twinx()
-        ax.plot(tr_r.times()-shift,tr_r.data,'r-',lw=.25)
-        ax.set_ylim(-np.abs(tr_r.data).max()*1.01,np.abs(tr_r.data).max()*1.01)
 
         if save:
             fig.savefig(f"{self.base_dir}/comp_pyprop_specfem.jpg")
@@ -745,8 +702,8 @@ class stream_synth(obs.Stream):
             attrs['perX'],attrs['cX'],
             '+r', ms=6,mew=1.5,label='c',)
         if indX < 0: indX = len(self) - indX
-        ax.plot(ds.U_ray_app.periods,ds.U_ray_app.isel(x=ind_xr).values,'b-')
-        ax.plot(ds.c_ray_app.periods,ds.c_ray_app.isel(x=ind_xr).values,'r-')
+        # ax.plot(ds.U_ray.periods,ds.U_ray.isel(x=ind_xr).values,'b-')
+        # ax.plot(ds.c_ray.periods,ds.c_ray.isel(x=ind_xr).values,'r-')
 
         ax.legend()
         ax.set_ylim(1,3)
@@ -760,7 +717,7 @@ class stream_synth(obs.Stream):
             '^g', ms=6,mew=1.5,label='Amplitude',)
         source_db = 10*np.log10(self.source_func_spectrum(2*np.pi*1/ds.c_ray.periods))
         site_effect = 10*np.log10(ds.S_ray_horz.isel(x=ind_xr).values)
-        ax_ampl.plot(ds.c_ray.periods,(source_db+site_effect),'g-',label='Site + Source')
+        # ax_ampl.plot(ds.c_ray.periods,(source_db+site_effect),'g-',label='Site + Source')
         ax_ampl.plot(ds.c_ray.periods,(site_effect),'g:',label='Site effect')
         ax_ampl.set_ylabel('Amplitude (dB)',color='g')
         ax_ampl.legend()
@@ -780,7 +737,9 @@ class stream_synth(obs.Stream):
             '.C1', ms=6,mew=1.5,label='Ellipticity',)
         # ax_ell.scatter(1/f,np.abs(HoverV_fft),marker='.')
         ax_ell.set_ylim(0,2)
-        ax_ell.set_ylabel('ellipticity')
+        ax_ell.set_ylabel('ellipticity',color='C1')
+        ax_ell.yaxis.label.set_color('C1')
+        ax_ell.tick_params(axis='y', colors='C1')
         return fig,(ax,ax_ampl,ax_ell)
 
     def plot_c_branches(self,ind,kmin,kmax,kstep):

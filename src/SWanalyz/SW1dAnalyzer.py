@@ -7,6 +7,8 @@ import glob
 import tqdm
 import os
 import matplotlib.pyplot as plt
+from matplotlib import cm
+from matplotlib.colors import Normalize
 
 import warnings
 import hashlib
@@ -15,7 +17,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 from scipy.sparse import lil_matrix,eye
-from scipy.sparse.linalg import lsqr
+
 from scipy.interpolate import CubicSpline
 from disba_modified import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity, AmplitudeSensitivity
 
@@ -442,7 +444,7 @@ class Specfem2DSection:
         self.xr_results = ds
         return ds
     
-    def attach_observation(self,st,refX,n_periods=50,**kwargs):
+    def attach_observation(self,st,refX,n_periods=50,ignore_receiv=0,**kwargs):
         nx = len(st)//2
         distances = np.empty(nx, dtype=float)
         for i in range(nx):
@@ -489,40 +491,40 @@ class Specfem2DSection:
         for i in range(nx):
             for key in attrs_list[-1].keys():
                 if np.isnan(np.sum(attrs_list[i][key])):
-                    continue
+                    attrs_list[i][key] = np.full_like(periods,np.nan)
+                elif key[:-1]=='per':
+                    attrs_list[i][key] = periods
                 elif key[-1]=='X':
                     ind = np.argsort(periodX_obs[i])
                     attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
                 elif key[-1]=='Z':
                     ind = np.argsort(periodZ_obs[i])
                     attrs_list[i][key] = CubicSpline(periodZ_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
-                    print(periodZ_obs[i][ind])
                 elif key=='ell':
-                    
                     ind = np.argsort(periodX_obs[i])
                     attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
 
         U_app = np.array([attrs_list[i]['UX'] for i in range(nx)])
         c_app = np.array([attrs_list[i]['cX'] for i in range(nx)])
-        no_measure = np.isnan(U_app[:,0])
+        no_measure = np.isnan(U_app).all(axis=1)
         U_app = U_app[~no_measure,:]
         c_app = c_app[~no_measure,:]
 
-        U_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,U_app,ref_slowness= None)
-        c_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,c_app,ref_slowness= None)
+        U_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,U_app,ignore_receiv=ignore_receiv)
+        c_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,c_app,ignore_receiv=ignore_receiv)
 
-        nT = st[0].ftanparam.nfout2_2
-        periods = attrs_list[0]["perX"]
+        U_loc = np.vstack((np.full((ignore_receiv,n_periods),np.nan),U_loc))
+        c_loc = np.vstack((np.full((ignore_receiv,n_periods),np.nan),c_loc))
 
-        cphvel = np.full((nx, nT),np.nan)
-        grpvel = np.full((nx, nT),np.nan)
-        cphvel_app = np.full((nx, nT),np.nan)
-        grpvel_app = np.full((nx, nT),np.nan)
-        ampltX = np.full((nx, nT),np.nan)
-        ampltZ = np.full((nx, nT),np.nan)
-        ampliX = np.full((nx, nT),np.nan)
-        ampliZ = np.full((nx, nT),np.nan)
-        ellipt = np.full((nx, nT),np.nan)
+        cphvel = np.full((nx, n_periods),np.nan)
+        grpvel = np.full((nx, n_periods),np.nan)
+        cphvel_app = np.full((nx, n_periods),np.nan)
+        grpvel_app = np.full((nx, n_periods),np.nan)
+        ampltX = np.full((nx, n_periods),np.nan)
+        ampltZ = np.full((nx, n_periods),np.nan)
+        ampliX = np.full((nx, n_periods),np.nan)
+        ampliZ = np.full((nx, n_periods),np.nan)
+        ellipt = np.full((nx, n_periods),np.nan)
         try:
             refAX = attrs_list[refX]['AX']
             refAZ = attrs_list[refX]['AZ']
@@ -586,7 +588,9 @@ class Specfem2DSection:
             print(f'self.xr_observed not defined, which means no observation data have been given. Make sure you have follow the proper steps. Concider running self.attach_observation().')
             raise AttributeError()
         refX = self.xr_observed.attrs['ref_site_indexX']
-        a = SurfaceWave1DAnalyzer(periods=self.xr_observed.periods.values)
+        T = self.xr_observed.periods.values
+        # T = T[~np.isnan(T)]
+        a = SurfaceWave1DAnalyzer(periods=T)
         ds_pred = self.apply_analyser(a,ref_ix=refX,ref_iy=0,run_name=self.run_name)
         dict_obs = dict()
         for k in self.xr_observed.keys():
@@ -626,12 +630,14 @@ class Specfem2DSection:
                 lengths[cell_id] += dl
         return lengths
     
-    def _path_vel2loc_vel(self,receivers,source,Vavg,lambda_reg = 0.2,ref_slowness=None):
+    def _path_vel2loc_vel(self,receivers,source,Vavg,ref=2.5,ignore_receiv=0,lambda_reg = 0.2,residual=False):
 
-        receivers = np.array(receivers).T
+        receivers = np.array(receivers).T[ignore_receiv:,:]
+        Vavg = Vavg[ignore_receiv:,:]
         source = np.array(source)
 
-        distances = np.linalg.norm(receivers - source, axis=1).reshape((receivers.shape[0],1))
+        # distances = np.linalg.norm(receivers - source, axis=1).reshape((receivers.shape[0],1))
+        distances = np.sqrt((receivers[:,0]-source[0])**2 + (receivers[:,1]-source[1])**2).reshape((receivers.shape[0],1))
         travel_times = distances / Vavg
         
         x_edges = np.hstack((source[0],receivers[:,0]))
@@ -652,14 +658,108 @@ class Specfem2DSection:
         # -----------------------------
         # Regularized inversion
         # -----------------------------
+        # Turn absolute slowness to anomaly with respect to reference model
+        s_start = np.ones_like(Vavg) * 1/ref
+        delta_t = travel_times - G @ s_start
         # Damping toward smooth/simple model
-        A = G.T @ G + lambda_reg**2 * eye(n_cells)
-        b = [G.T @ travel_times[:,i] for i in range(Vavg.shape[1])]
+        A = G.T @ G + lambda_reg**2 * eye(n_cells) # ???
+        b = G.T @ delta_t
         # Loop on frequencies
-        s_est = map(lambda x: lsqr(A, x)[0],b)      # slowness, s/m
+        A_inv = np.linalg.inv(A.toarray())
+        # plt.figure()
+        # plt.imshow(A_inv @ A)
+        # plt.show()
+        s_est = map(lambda x: A_inv @ x,list(b.T))
         s_est = np.array([s for s in s_est]).T
-        v_est = 1.0 / s_est        # velocity, m/s
-        return v_est#.reshape(ny, nx).squeeze()
+        # s_est = map(lambda x: lsqr(A, x),list(b.T))      # slowness, s/m
+        # s_est = np.array([s[0] for s in s_est]).T
+        # s_est += s_start
+        v_est = 1.0 / (s_est + s_start)      # velocity, m/s
+        if not residual:
+            return v_est.squeeze()#.reshape(ny, nx)
+        else:
+            # rtot = map(lambda x: lsqr(A, x)[3],list(b.T))
+            # rtot = np.linalg.norm(np.array([s for s in rtot]).T)
+            # rtot = 1.0 / rtot
+            b = np.array([x for x in b])
+            rtot = np.linalg.norm(A @ s_est - b)
+            rfit = np.linalg.norm(G @ s_est - delta_t)
+            rreg = np.linalg.norm(s_est)
+            return v_est.squeeze(),rtot,rfit,rreg
+        
+    def plot_L_curve(self,st,ref_u_kms = 2.5):
+        ds = self.xr_results
+        lambdas=np.logspace(-3,3,100)
+        U_app = self.xr_observed["U_ray_app"]
+        periods = U_app.periods.values
+        if ref_u_kms == 'disba':
+            ref_u_kms = CubicSpline(ds.periods.values,ds.U_ray.isel(x=0).values,extrapolate=False)(periods)
+        if ref_u_kms == 'noisy':
+            ref_u_kms = CubicSpline(ds.periods.values,ds.U_ray.isel(x=0).values,extrapolate=False)(periods) - 0.5 + np.random.rand(periods.shape[0])
+        nl = len(lambdas)
+        # c_app = self.xr_observed["c_ray_app"]
+        receiv_ignore = 6
+
+        x_receivers = U_app.x
+        y_receivers = np.zeros_like(x_receivers)
+        receivers = np.array([x_receivers,y_receivers])
+        source = [st.xsource,0]
+
+        # Remove periods with no point
+        no_measure = np.isnan(U_app).all(axis=1)
+        U_app = U_app[~no_measure,:]
+        # c_app = c_app[~no_measure,:]
+        receivers = receivers[:,~no_measure]
+
+        # Remove station with no point
+        no_measure = np.isnan(U_app).any(axis=0)
+        U_app = U_app[:,~no_measure]
+        periods = periods[~no_measure]
+        if np.size(ref_u_kms) != 1:
+            ref_u_kms = ref_u_kms[~no_measure]
+
+        # c_app = c_app[:,~no_measure]
+        U = list()
+        fit = np.zeros_like(lambdas)
+        reg = np.zeros_like(lambdas)
+        tot = np.zeros_like(lambdas)
+        for i,l in tqdm.tqdm(enumerate(lambdas)):
+            U_,tot[i],fit[i],reg[i] = self._path_vel2loc_vel(receivers,source,U_app,ref_u_kms,lambda_reg=l,residual=True,ignore_receiv=receiv_ignore)
+            U.append(U_)
+            # c_loc = self._path_vel2loc_vel(receivers,source,c_app,ref_slowness= None,lambda_reg=l)
+
+
+        fig,axs = plt.subplots(nrows=1,ncols=2,figsize=(12,6))
+        ax = axs[1]
+        # plt.scatter(reg,fit,c=np.log10(lambdas),cmap='jet')
+        sc = ax.scatter(reg,fit,c=lambdas,cmap='jet')
+        # plt.yscale('log')
+        # plt.xscale('log')
+        ax.set_xlabel('Model variance')
+        ax.set_ylabel('Data missfit')
+        plt.colorbar(sc,ax=ax,label='lambda')
+        # plt.colorbar(label='log10(lambda)')
+        
+        ax = axs[0]
+        norm = Normalize(vmin=lambdas.min(), vmax=lambdas.max())
+        # Colormap jet
+        cmap = cm.get_cmap('jet')
+        for i,l in enumerate(lambdas):
+            ax.plot(periods,np.array(U)[i,-1,:].T,label=f'_lambda= {lambdas[i]:0.01}',c=cmap(norm(l)))
+        ax.plot(ds.periods,ds.isel(x=0).U_ray,'k--',label='Theory')
+        if np.size(ref_u_kms)==1:
+            ax.plot(periods,ref_u_kms*np.ones_like(periods),'r--',label='Starting point')
+        else:
+            ax.plot(periods,ref_u_kms,'r--',label='Starting point')
+        ax.plot(periods,U_app.T[:,receiv_ignore:],'b--',label='_Observation')
+
+        plt.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap),ax=ax,label='lambda',)
+        ax.set_ylabel('Group velocity (km/s)')
+        ax.set_xlabel('periods (s)')
+        ax.set_xlim(periods[0],periods[-1],)
+        plt.title('Inversed group velocity at the furthest station')
+        ax.legend()
+
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
         ds = self.xr_results
@@ -1053,6 +1153,59 @@ class Specfem2DSection:
         axs[2].invert_yaxis()
         fig.savefig(outfile+'.png',dpi=500)
         fig.savefig(outfile+'.pdf',dpi=500)
+
+    def plot_attrs(self,st,indX):
+        ds = self.xr_results
+        ind_xr = np.searchsorted(ds.x.values,st[indX].stats.distance + st.xsource)
+        ds = ds.isel(x=ind_xr)
+        dss = self.xr_observed.isel(x=ind_xr)
+        fig, ax = plt.subplots(figsize=(8,4))
+        fig.subplots_adjust(right=0.75)
+        fig.suptitle(f'Source-receiver: {(st[indX].stats.distance)/1000:0.01f}km')
+
+        ax.plot(
+            dss.periods,dss.U_ray,
+            'xb', ms=6,mew=1.5,label='U',)
+        ax.plot(
+            dss.periods,dss.c_ray,
+            '+r', ms=6,mew=1.5,label='c',)
+        if indX < 0: indX = len(st) - indX
+        ax.plot(ds.U_ray.periods,ds.U_ray.values,'b-')
+        ax.plot(ds.c_ray.periods,ds.c_ray.values,'r-')
+
+        ax.legend()
+        ax.set_ylim(1,3)
+        ax.set_xlim(0,1.5)
+        ax.set_xlabel('Period (s)')
+        ax.set_ylabel('Velocity (km/s)')
+
+        ax_ampl = ax.twinx()
+        ax_ampl.plot(
+            dss.periods,dss.ampl_ray_h,
+            '^g', ms=6,mew=1.5,label='_Amplification horz Rayleigh',)
+        ax_ampl.plot(ds.periods,ds.ampl_ray_h,'g:',label='_Amplification horz Rayleigh')
+        ax_ampl.set_ylabel('Amplification horz Rayleigh',color='g')
+        # ax_ampl.legend()
+        ax_ampl.set_xlim(0,2)
+
+        ax_ell = ax.twinx()
+        ax_ell.spines["right"].set_position(("axes", 1.2))
+        ax_ell.set_frame_on(True)
+        ax_ell.patch.set_visible(False)
+        for sp in ax_ell.spines.values():
+            sp.set_visible(False)
+        ax_ell.spines["right"].set_visible(True)
+
+        ax_ell.plot(ds.ellip_ray.periods,ds.ellip_ray.values,'C1-')
+        plt.plot(dss.periods,dss.ellip_ray,
+            '.C1', ms=6,mew=1.5,label='Ellipticity',)
+        # ax_ell.scatter(1/f,np.abs(HoverV_fft),marker='.')
+        ax_ell.set_ylim(0,2)
+        ax_ell.set_ylabel('ellipticity',color='C1')
+        ax_ell.yaxis.label.set_color('C1')
+        ax_ell.tick_params(axis='y', colors='C1')
+        return fig,(ax,ax_ampl,ax_ell)
+
 
 class SurfaceWave1DAnalyzer:
     """Compute 1-D semi-analytical Rayleigh and Love responses with DISBA."""
