@@ -10,6 +10,7 @@ from scipy.signal import periodogram,hilbert
 from PIL import Image as PImage
 import fnmatch
 from scipy.interpolate import CubicSpline
+from scipy.integrate import cumulative_trapezoid as cumtrapz
 
 from aftan import pyaftan as aftan
 from SWAttriSynth.synthetic_trace import ftan_synth
@@ -337,7 +338,8 @@ class stream_synth(obs.Stream):
         try : e = AX/AZ
         except Exception as err: 
             print(err)
-            e = AX/CubicSpline(perZ,AZ)(perX)
+            asort = np.argsort(perZ)
+            e = AX/CubicSpline(perZ[asort],AZ[asort])(perX)
         # _,interX,interZ = np.intersect1d(AX,AZ,return_indices=True)
         
         return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
@@ -549,11 +551,21 @@ class stream_synth(obs.Stream):
         tmp.plot(type='section',color='network',**kwargs)
         plt.show()
 
+    def plot_comp_w_pyprop(self,st_pp,ds_pp,ds_sp,**kwargs):
+        fig,axs = plt.subplots(nrows=1,ncols=2,figsize=(12,6))
+        
+        ax = axs[0]
+        # Traces for specfem and pyprop8
+        
+
+        ax = axs[1]
+        # Attributes for specfem and pyprop8
+        
     def plot_comp_w_pyprop(self,st_ref,ds,sect,N_wf=10,tmin=0,tmax=20,freqmin=2,freqmax=10,indimg=5,ref_ind=10,scale=1,
                            xmin=-45,xmax=-20,zmin=25,zmax=31, z_annot=(27,30),x_annot=-34,
                            save=True, show_plot=True, **kwargs):
+        
         fig,axs = plt.subplots(nrows=1,ncols=2,figsize=(12,6))
-
         ax = axs[0]
         
         ax.scatter(self.xsource * 1E-3, 0, marker='*', c='r')
@@ -600,20 +612,13 @@ class stream_synth(obs.Stream):
         tr = self[ref_ind].copy()#.filter(type='bandpass',freqmin=freqmin,freqmax=freqmax)
         tr.data = tr.data.astype(np.float32)
 
+        if 'Z' in tr.stats.channel: piover4=2
+        else : piover4=0
+
         tr.aftan(
             pmf = True,
-            piover4 = 2,
-            vmin = 2.15,
-            vmax= 3,
-            tmin = .05,
-            tmax= 1.4,
-            tresh= 15.0, # This controls jump detection sensitivity. If the curve is zig-zagging, lowering it slightly can help; if it overreacts, increasing it can help.
-            ffact=1.7, # This changes filter sharpness. If two ridges are close, increasing it a little can separate them better, but this is a second-order adjustment.
-            fmatch=3.0,
-            nfin=28,
-            npoints=100, 
-            # tmin= 1/freqmin,
-            # tmax = 1/freqmax,
+            piover4 = piover4,
+            vmin=2,vmax=3,tmin=.05,tmax=1.5,
             predV= np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=0).values)).T,
             **kwargs)
         
@@ -621,20 +626,14 @@ class stream_synth(obs.Stream):
         tr_r = aftan.aftantrace(data=tr_r.data, header=tr_r.stats)
         
         tr_r.data = tr_r.data.astype(np.float32)
-
+        if 'Z' in tr_r.stats.channel: piover4=2
+        else : piover4=0
         tr_r.aftan(
             pmf = True,
-             vmin = 2.15,
-            vmax= 3,
-            tmin = .05,
-            tmax= 1.4,
-            tresh= 15.0, # This controls jump detection sensitivity. If the curve is zig-zagging, lowering it slightly can help; if it overreacts, increasing it can help.
-            ffact=1.7, # This changes filter sharpness. If two ridges are close, increasing it a little can separate them better, but this is a second-order adjustment.
-            fmatch=3.0,
-            nfin=28,
-            npoints=100, 
+            piover4 = piover4,
+            vmin=2,vmax=3,tmin=.05,tmax=1.5,
             predV= np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=0).values)).T,
-            piover4 = 2.0,) #3
+            **kwargs) #3
      
         fp = tr.ftanparam
         fp_r = tr_r.ftanparam
@@ -674,9 +673,7 @@ class stream_synth(obs.Stream):
             fp_r.arr2_2[1, :fp.nfout2_2],fp.arr2_2[4, :fp.nfout2_2],
             marker='^',ec='g',fc='none', s=25,label='Amplitude pyprop',)
         source_db = 10*np.log10(source_time_func(2*np.pi*ds.c_ray.periods))
-        site_db = ds.S_ray_vert.isel(x=0).values
-        ax.plot(ds.c_ray.periods,-1*(source_db+site_db),'g-')
-        # ax.plot(ds.c_ray.periods,100*site_db,'g-.',label='Site term for Vert Ray')
+
         ax.set_ylabel('Amplitude (dB)',color='g')
 
 
@@ -761,15 +758,17 @@ class stream_synth(obs.Stream):
         pha = tr.ftanparam.arr2_1[3, :tr.ftanparam.nfout2_1]
         U = tr.ftanparam.arr2_1[2, :tr.ftanparam.nfout2_1]
         omega = 2*np.pi/tr.ftanparam.arr2_1[1, :tr.ftanparam.nfout2_1]
-        dist = tr.stats.distance
+        dist = tr.stats.distance/1000
+        Tg = dist/U
         fig = plt.figure()
         for k in range(kmin,kmax,kstep):
-            c = lambda w: dist/(dist/U - (2*np.pi*k+pha)/w)
-            plt.plot(2*np.pi/omega,c(omega))
-        plt.show()
-
-        # Plot multiple possible c dispersion curves knowing the group dispersion but not the a priori c dispersion
-        pass
+            denom = Tg - (pha + 2.0 * np.pi * k) / omega
+            c = dist/denom
+            plt.scatter(2*np.pi/omega,c,marker='.')
+        plt.ylim(1.5, 4)
+        plt.ylabel('C (km/s)')
+        plt.xlabel('Periods (s)')
+        # plt.show()
 
     def plot_ellipt(self,indX,indZ,ds,t_start,t_end):
 

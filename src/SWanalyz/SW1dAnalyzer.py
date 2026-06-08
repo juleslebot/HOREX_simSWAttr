@@ -1161,7 +1161,7 @@ class Specfem2DSection:
         dss = self.xr_observed.isel(x=ind_xr)
         fig, ax = plt.subplots(figsize=(8,4))
         fig.subplots_adjust(right=0.75)
-        fig.suptitle(f'Source-receiver: {(st[indX].stats.distance)/1000:0.01f}km')
+        fig.suptitle(f'Source-receiver: {(st[indX].stats.distance)/1000:0.01f}km_{self.run_name}')
 
         ax.plot(
             dss.periods,dss.U_ray,
