@@ -199,23 +199,38 @@ def _trigger(nf, grvel, om , tresh):
         (numba.float32, numba.float32, numba.float32, numba.float32, numba.int64), nopython=True)
 def _tapers(omb, ome, dom, alpha, ns):
     """spectra tapering
-    """        
+    """
+    ampdom              = np.zeros(ns, dtype=np.float32)
+    maxbin              = int(ns / 2) + 1
+
     om2d                = omb/dom
     tresh               = 0.5
     wd                  = max(16., om2d*np.sqrt(tresh/alpha) )
     om1                 = int(round(max(1, om2d-wd/2)))
-    om2                 = int(round(min(ns*1, om1+wd)))
-    ampdom              = np.zeros(ns, dtype=np.float32)
-    iArr1               = np.arange(float(om2-om1+1))+om1
-    ampdom[om1-1:om2]   = (1.-np.cos(np.pi/(om2-om1)*(iArr1-om1)))/2.
+    om2                 = int(round(om1+wd))
+    om1                 = min(max(1, om1), maxbin)
+    om2                 = min(max(om1, om2), maxbin)
+    if om2 > om1:
+        iArr1               = np.arange(float(om2-om1+1))+om1
+        ampdom[om1-1:om2]   = (1.-np.cos(np.pi/(om2-om1)*(iArr1-om1)))/2.
+    else:
+        ampdom[om1-1]       = 1.
+
     om3d                = ome/dom
     wd                  = max(16., om3d*np.sqrt(tresh/alpha))
-    om4                 = int(round(min(ns*1, om3d+wd/2)))
-    om3                 = int(round(max(1, om4-wd)))
-    iArr2               = np.arange(float(om4-om3+1))+om3
-    iArr2               = iArr2[::-1]
-    ampdom[om3-1:om4]   = (1.-np.cos(np.pi/(om4-om3)*(iArr2-om3)))/2.
-    ampdom[om2-1:om3]   = 1.
+    om4                 = int(round(om3d+wd/2))
+    om3                 = int(round(om4-wd))
+    om4                 = min(max(1, om4), maxbin)
+    om3                 = min(max(1, om3), om4)
+    if om4 > om3:
+        iArr2               = np.arange(float(om4-om3+1))+om3
+        iArr2               = iArr2[::-1]
+        ampdom[om3-1:om4]   = (1.-np.cos(np.pi/(om4-om3)*(iArr2-om3)))/2.
+    else:
+        ampdom[om3-1]       = 1.
+
+    if om3 > om2:
+        ampdom[om2-1:om3]   = 1.
     omdom               = np.arange(ns)*dom
     omstart             = omb
     inds                = om1
@@ -952,10 +967,32 @@ class aftantrace(obspy.core.trace.Trace):
         # phase matched filter aftan
         if pmf:
             if self.ftanparam.nfout2_1<3:
+                self._use_basic_aftan_as_pmf()
                 return
-            self._aftanipg(piover4=piover4, vmin=vmin, vmax=vmax, tresh=tresh, ffact=ffact, taperl=taperl,
-                snr=snr, fmatch=fmatch, nfin=nfin, npoints=npoints, perc=perc, predV=predV)
+            try:
+                self._aftanipg(piover4=piover4, vmin=vmin, vmax=vmax, tresh=tresh, ffact=ffact, taperl=taperl,
+                    snr=snr, fmatch=fmatch, nfin=nfin, npoints=npoints, perc=perc, predV=predV)
+            except ValueError as err:
+                warnings.warn(
+                    f'Phase-matched AFTAN failed for {self.stats.network}.{self.stats.station}; '
+                    f'using basic AFTAN results instead. Original error: {err}',
+                    UserWarning,
+                    stacklevel=1,
+                )
+                self._use_basic_aftan_as_pmf()
         return
+
+    def _use_basic_aftan_as_pmf(self):
+        """Use first-pass AFTAN arrays when phase-matched filtering is invalid."""
+        self.ftanparam.nfout1_2 = self.ftanparam.nfout1_1
+        self.ftanparam.arr1_2 = self.ftanparam.arr1_1.copy()
+        self.ftanparam.nfout2_2 = self.ftanparam.nfout2_1
+        self.ftanparam.arr2_2 = self.ftanparam.arr2_1.copy()
+        self.ftanparam.tamp_2 = self.ftanparam.tamp_1
+        self.ftanparam.nrow_2 = self.ftanparam.nrow_1
+        self.ftanparam.ncol_2 = self.ftanparam.ncol_1
+        self.ftanparam.ampo_2 = self.ftanparam.ampo_1.copy()
+        self.ftanparam.ierr_2 = 1 if self.ftanparam.nfout2_2 else 2
     
     def _aftanpg(self, piover4, vmin, vmax, tmin, tmax, tresh, ffact, taperl, nfin, npoints, perc, predV):
         """ Basic aftan analysis, internal function
@@ -1127,12 +1164,21 @@ class aftantrace(obspy.core.trace.Trace):
             nprpv   = 0
             phprper = np.array([])
             phprvel = np.array([])
-        tmin    = self.ftanparam.arr2_1[1,0]
-        tmax    = self.ftanparam.arr2_1[1,-1]
         dt      = self.stats.delta
         tb      = self.stats.sac.b
         nsam    = self.stats.npts
         dist    = self.stats.sac.dist
+        period1 = self.ftanparam.arr2_1[1, :self.ftanparam.nfout2_1]
+        period1 = period1[np.isfinite(period1) & (period1 > 0.)]
+        period1 = period1[period1 >= 2. * dt]
+        if period1.size < 3:
+            self._use_basic_aftan_as_pmf()
+            return
+        tmin    = float(np.min(period1))
+        tmax    = float(np.max(period1))
+        if (not np.isfinite(tmin)) or (not np.isfinite(tmax)) or tmax <= tmin:
+            self._use_basic_aftan_as_pmf()
+            return
         # end of preparing data
         # alpha=ffact*20.*np.sqrt(dist/1000.)
         alpha   = ffact*20.

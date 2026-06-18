@@ -108,12 +108,12 @@ end_z  = 30000      # Max z coordinate
 nx = 300  # Number of sampling points in x direction
 nz = 300 # Number of sampling points in z direction
 
-DENSITY = 2700  # Density of water in kg.m-3. We suppose it homogeneous
+DENSITY = 2700  # Density of background in kg.m-3. We suppose it homogeneous
 VP = 5440
 VS = 3200
 
 RADIUS = 1000 # Radius of the reservoir (in meters)
-DEPTH_TOP = 2000 # Depth of the top of the reservoir (in meters)
+DEPTH_TOP = 500 # Depth of the top of the reservoir (in meters)
 RHO_RES = 1800
 VP_RES = 3900
 VS_RES = 2600
