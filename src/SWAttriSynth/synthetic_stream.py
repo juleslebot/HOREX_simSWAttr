@@ -335,14 +335,52 @@ class stream_synth(obs.Stream):
         UZ = fpZ.arr2_2[2, :fpZ.nfout2_2]
         AZ = fpZ.arr2_2[7, :fpZ.nfout2_2]
 
-        try : e = AX/AZ
-        except Exception as err: 
-            print(err)
-            asort = np.argsort(perZ)
-            e = AX/CubicSpline(perZ[asort],AZ[asort])(perX)
+        e = self._amplitude_ratio_on_periods(perX, AX, perZ, AZ)
         # _,interX,interZ = np.intersect1d(AX,AZ,return_indices=True)
         
         return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
+
+    @staticmethod
+    def _unique_period_values(periods, values):
+        periods = np.asarray(periods, dtype=float)
+        values = np.asarray(values, dtype=float)
+        mask = np.isfinite(periods) & np.isfinite(values)
+        periods = periods[mask]
+        values = values[mask]
+
+        if periods.size == 0:
+            return periods, values
+
+        order = np.argsort(periods)
+        periods = periods[order]
+        values = values[order]
+        unique_periods, inverse = np.unique(periods, return_inverse=True)
+        unique_values = np.empty_like(unique_periods, dtype=float)
+        for i in range(unique_periods.size):
+            unique_values[i] = np.nanmean(values[inverse == i])
+
+        return unique_periods, unique_values
+
+    @staticmethod
+    def _amplitude_ratio_on_periods(perX, AX, perZ, AZ):
+        perX = np.asarray(perX, dtype=float)
+        AX = np.asarray(AX, dtype=float)
+        perZ = np.asarray(perZ, dtype=float)
+        AZ = np.asarray(AZ, dtype=float)
+
+        if AX.shape == AZ.shape and perX.shape == perZ.shape and np.allclose(perX, perZ, equal_nan=True):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return AX / AZ
+
+        perZ_unique, AZ_unique = stream_synth._unique_period_values(perZ, AZ)
+        AZ_on_X = np.full_like(perX, np.nan, dtype=float)
+        if perZ_unique.size == 1:
+            AZ_on_X[:] = AZ_unique[0]
+        elif perZ_unique.size > 1:
+            AZ_on_X = np.interp(perX, perZ_unique, AZ_unique, left=np.nan, right=np.nan)
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return AX / AZ_on_X
     
     @staticmethod
     def water_level(x,epsilon=.01):

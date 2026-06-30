@@ -112,11 +112,16 @@ DENSITY = 2700  # Density of background in kg.m-3. We suppose it homogeneous
 VP = 5440
 VS = 3200
 
-RADIUS = 1000 # Radius of the reservoir (in meters)
-DEPTH_TOP = 500 # Depth of the top of the reservoir (in meters)
+RADIUS = 500 # Radius of the reservoir (in meters)
+DEPTH_TOP = 2000 # Depth of the top of the reservoir (in meters)
 RHO_RES = 1800
 VP_RES = 3900
 VS_RES = 2600
+
+DEPTH_BAS = 1000
+RHO_BAS = 1800
+VP_BAS = 3900
+VS_BAS = 2600
 
 ##################### Set your velocity model below #####################
 
@@ -128,6 +133,13 @@ x = np.linspace(orig_x,end_x,nx)
 z = np.linspace(orig_z,end_z,nz)
 
 xz = np.meshgrid(x,z)
+
+z_res = end_z - DEPTH_BAS
+basin = (xz[1] >= z_res) * (xz[0] >= orig_x + (end_x - orig_x)*0.25)
+rho[basin] = RHO_BAS
+vs[basin] = VS_BAS
+vp[basin] = VP_BAS
+
 x_res = orig_x + (end_x - orig_x)*0.9
 z_res = end_z - (DEPTH_TOP + RADIUS)
 reservoir = np.sqrt((xz[0]-x_res)**2 + (xz[1]-z_res)**2) <= RADIUS

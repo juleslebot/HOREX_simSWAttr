@@ -349,7 +349,7 @@ class Specfem2DSection:
 
         return unique_indices, mapping
     
-    def apply_analyser(self, analyzer:SurfaceWave1DAnalyzer, run_name, ref_ix:int=0, ref_iy:int=0, oudir_format ='/Users/mantle8/run_specfem2d/{}/SWAMP/',force_recompute=False):
+    def apply_analyser(self, analyzer:SurfaceWave1DAnalyzer, run_name, ref_ix:int=0, ref_iy:int=0, oudir_format ='/Users/mantle8/run_specfem2d/{}/SWAMP/',force_recompute=True):
         model_ref = self.build_layered_model(ref_ix,ref_iy)
         refR, refL = analyzer.compute_reference(model_ref)
         outdir = oudir_format.format(run_name)
@@ -465,6 +465,55 @@ class Specfem2DSection:
         # ds.to_netcdf(os.path.dirname(os.path.dirname(outdir))+'/1d_swamp.netcdf')
         self.xr_results = ds
         return ds
+
+    @staticmethod
+    def _interp_period_axis(values, source_periods, target_periods, extrapolate=True):
+        values = np.asarray(values, dtype=float)
+        source_periods = np.asarray(source_periods, dtype=float)
+        target_periods = np.asarray(target_periods, dtype=float)
+
+        squeeze = values.ndim == 1
+        if squeeze:
+            values = values[None, :]
+
+        if values.shape[-1] != source_periods.size:
+            raise ValueError(
+                f"Period axis mismatch: values last dimension is {values.shape[-1]}, "
+                f"but source_periods has length {source_periods.size}."
+            )
+
+        if source_periods.size == target_periods.size and np.allclose(source_periods, target_periods):
+            out = values.copy()
+            return out[0] if squeeze else out
+
+        out = np.full((values.shape[0], target_periods.size), np.nan, float)
+        for i, row in enumerate(values):
+            valid = np.isfinite(source_periods) & np.isfinite(row)
+            if np.sum(valid) == 0:
+                continue
+
+            src = source_periods[valid]
+            val = row[valid]
+            order = np.argsort(src)
+            src = src[order]
+            val = val[order]
+            src_unique, inverse = np.unique(src, return_inverse=True)
+            val_unique = np.empty_like(src_unique, dtype=float)
+            for j in range(src_unique.size):
+                val_unique[j] = np.nanmean(val[inverse == j])
+
+            if src_unique.size == 1:
+                if extrapolate:
+                    out[i, :] = val_unique[0]
+                else:
+                    out[i, np.isclose(target_periods, src_unique[0], rtol=1e-8, atol=1e-12)] = val_unique[0]
+                continue
+
+            left = val_unique[0] if extrapolate else np.nan
+            right = val_unique[-1] if extrapolate else np.nan
+            out[i, :] = np.interp(target_periods, src_unique, val_unique, left=left, right=right)
+
+        return out[0] if squeeze else out
     
     def attach_observation(self,st,refX,n_periods=50,ignore_receiv=0,lambda_l=1,**kwargs):
         nx = len(st)//2
@@ -511,8 +560,16 @@ class Specfem2DSection:
                 periodX_obs.append(nanX)
                 periodZ_obs.append(nanZ)
 
-        min_period = np.nanmin([p[0] for p in periodX_obs])
-        max_period = np.nanmax([p[-1] for p in periodX_obs])
+        finite_periods = [
+            np.asarray(p, dtype=float)[np.isfinite(p)]
+            for p in periodX_obs
+            if np.any(np.isfinite(p))
+        ]
+        if not finite_periods:
+            raise ValueError("No finite AFTAN periods were measured.")
+        finite_periods = np.concatenate(finite_periods)
+        min_period = np.nanmin(finite_periods)
+        max_period = np.nanmax(finite_periods)
         periods = np.linspace(min_period,max_period,n_periods)
         for i in range(nx):
             for key in attrs_list[-1].keys():
@@ -521,26 +578,28 @@ class Specfem2DSection:
                 elif key[:-1]=='per':
                     attrs_list[i][key] = periods
                 elif key[-1]=='X':
-                    ind = np.argsort(periodX_obs[i])
-                    attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+                    attrs_list[i][key] = self._interp_period_axis(attrs_list[i][key], periodX_obs[i], periods, extrapolate=False)
                 elif key[-1]=='Z':
-                    ind = np.argsort(periodZ_obs[i])
-                    attrs_list[i][key] = CubicSpline(periodZ_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+                    attrs_list[i][key] = self._interp_period_axis(attrs_list[i][key], periodZ_obs[i], periods, extrapolate=False)
                 elif key=='ell':
-                    ind = np.argsort(periodX_obs[i])
-                    attrs_list[i][key] = CubicSpline(periodX_obs[i][ind],attrs_list[i][key][ind],extrapolate=False)(periods)
+                    attrs_list[i][key] = self._interp_period_axis(attrs_list[i][key], periodX_obs[i], periods, extrapolate=False)
 
         U_app = np.array([attrs_list[i]['UX'] for i in range(nx)])
         c_app = np.array([attrs_list[i]['cX'] for i in range(nx)])
         no_measure = np.isnan(U_app).all(axis=1)
+        measure_mask = ~no_measure
+        ref_U = self._interp_period_axis(self.xr_results.U_ray.values[:nx], self.xr_results.periods.values, periods)
+        ref_c = self._interp_period_axis(self.xr_results.c_ray.values[:nx], self.xr_results.periods.values, periods)
+        ref_U = ref_U[measure_mask, :]
+        ref_c = ref_c[measure_mask, :]
         U_app = U_app[~no_measure,:]
         c_app = c_app[~no_measure,:]
 
         if lambda_l == 'l_curve':
             lambda_l = self.plot_L_curve(st,ref_u_kms=U_app[:,0],plot=False)
 
-        U_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,U_app,ignore_receiv=ignore_receiv,lambda_reg=lambda_l)
-        c_loc = self._path_vel2loc_vel(receivers[:,~no_measure],source,c_app,ignore_receiv=ignore_receiv,lambda_reg=lambda_l)
+        U_loc = self._path_vel2loc_vel(receivers[:,measure_mask],source,U_app,ignore_receiv=ignore_receiv,lambda_reg=lambda_l,ref=ref_U)
+        c_loc = self._path_vel2loc_vel(receivers[:,measure_mask],source,c_app,ignore_receiv=ignore_receiv,lambda_reg=lambda_l,ref=ref_c)
 
         U_loc = np.vstack((np.full((ignore_receiv,n_periods),np.nan),U_loc))
         c_loc = np.vstack((np.full((ignore_receiv,n_periods),np.nan),c_loc))
@@ -658,10 +717,71 @@ class Specfem2DSection:
                 cell_id = iy * nx + ix
                 lengths[cell_id] += dl
         return lengths
+
+    @staticmethod
+    def _format_reference_velocity(ref, n_input, n_cells, n_periods, ignore_receiv):
+        """
+        Convert a scalar, period vector, space vector, or space-period grid to
+        the local inversion-cell velocity array expected by _path_vel2loc_vel.
+        """
+        ref_values = getattr(ref, "values", ref)
+        ref_values = np.asarray(ref_values, dtype=float)
+
+        if ref_values.ndim == 0 or ref_values.size == 1:
+            ref_grid = np.full((n_cells, n_periods), float(ref_values.reshape(-1)[0]))
+        elif ref_values.ndim == 1:
+            if ref_values.size == n_periods:
+                ref_grid = np.broadcast_to(ref_values[None, :], (n_cells, n_periods)).copy()
+            elif ref_values.size == n_input:
+                ref_grid = np.broadcast_to(ref_values[ignore_receiv:, None], (n_cells, n_periods)).copy()
+            elif ref_values.size == n_cells:
+                ref_grid = np.broadcast_to(ref_values[:, None], (n_cells, n_periods)).copy()
+            else:
+                raise ValueError(
+                    "ref must be a scalar, a period vector, a receiver/cell vector, "
+                    f"or a 2-D velocity grid. Got 1-D shape {ref_values.shape}, "
+                    f"expected length {n_periods}, {n_input}, or {n_cells}."
+                )
+        elif ref_values.ndim == 2:
+            if ref_values.shape == (n_cells, n_periods):
+                ref_grid = ref_values.copy()
+            elif ref_values.shape == (n_input, n_periods):
+                ref_grid = ref_values[ignore_receiv:, :].copy()
+            elif ref_values.shape == (n_periods, n_cells):
+                ref_grid = ref_values.T.copy()
+            elif ref_values.shape == (n_periods, n_input):
+                ref_grid = ref_values.T[ignore_receiv:, :].copy()
+            elif ref_values.shape == (n_cells, 1):
+                ref_grid = np.broadcast_to(ref_values, (n_cells, n_periods)).copy()
+            elif ref_values.shape == (n_input, 1):
+                ref_grid = np.broadcast_to(ref_values[ignore_receiv:, :], (n_cells, n_periods)).copy()
+            elif ref_values.shape == (1, n_periods):
+                ref_grid = np.broadcast_to(ref_values, (n_cells, n_periods)).copy()
+            else:
+                raise ValueError(
+                    "ref 2-D velocity grid must have shape "
+                    f"({n_cells}, {n_periods}), ({n_input}, {n_periods}), "
+                    f"({n_periods}, {n_cells}), or ({n_periods}, {n_input}); "
+                    f"got {ref_values.shape}."
+                )
+        else:
+            raise ValueError(f"ref must be scalar, 1-D, or 2-D; got {ref_values.ndim}-D.")
+
+        if not np.all(np.isfinite(ref_grid) & (ref_grid > 0.0)):
+            raise ValueError("ref velocity model must contain only finite positive values.")
+
+        return ref_grid
     
     def _path_vel2loc_vel(self,receivers,source,Vavg,ref=2.5,ignore_receiv=0,lambda_reg = 0.2,residual=False):
 
-        receivers = np.array(receivers).T[ignore_receiv:,:]
+        receivers = np.array(receivers).T
+        Vavg = np.asarray(Vavg, dtype=float)
+        if Vavg.ndim == 1:
+            Vavg = Vavg[:, None]
+        n_input = Vavg.shape[0]
+        n_periods = Vavg.shape[1]
+
+        receivers = receivers[ignore_receiv:,:]
         Vavg = Vavg[ignore_receiv:,:]
         source = np.array(source)
 
@@ -688,7 +808,8 @@ class Specfem2DSection:
         # Regularized inversion
         # -----------------------------
         # Turn absolute slowness to anomaly with respect to reference model
-        s_start = np.ones_like(Vavg) * 1/ref
+        ref_velocity = self._format_reference_velocity(ref, n_input, n_cells, n_periods, ignore_receiv)
+        s_start = 1.0 / ref_velocity
         delta_t = travel_times - G @ s_start
         # Damping toward smooth/simple model
         A = G.T @ G + lambda_reg**2 * eye(n_cells) # ???
@@ -716,16 +837,16 @@ class Specfem2DSection:
             rreg = np.linalg.norm(s_est)
             return v_est.squeeze(),rtot,rfit,rreg
         
-    def plot_L_curve(self,st,ref_u_kms = 2.5,xlims=None,ylims=None,lambdas=None,receiv_ignore = 6,plot=True):
+    def plot_L_curve(self,st,indsta=-1,ref_u_kms = 'disba',xlims=None,ylims=None,lambdas=None,receiv_ignore = 6,plot=True):
         ds = self.xr_results
-        if (lambdas==None).all():
+        if lambdas is None:
             lambdas=np.logspace(-3,3,100)
         U_app = self.xr_observed["U_ray_app"]
         periods = U_app.periods.values
-        if ref_u_kms == 'disba':
-            ref_u_kms = CubicSpline(ds.periods.values,ds.U_ray.isel(x=0).values,extrapolate=False)(periods)
-        if ref_u_kms == 'noisy':
-            ref_u_kms = CubicSpline(ds.periods.values,ds.U_ray.isel(x=0).values,extrapolate=False)(periods) - 0.5 + np.random.rand(periods.shape[0])
+        if isinstance(ref_u_kms, str) and ref_u_kms == 'disba':
+            ref_u_kms = self._interp_period_axis(ds.U_ray.values, ds.periods.values, periods)
+        if isinstance(ref_u_kms, str) and ref_u_kms == 'noisy':
+            ref_u_kms = self._interp_period_axis(ds.U_ray.values, ds.periods.values, periods) - 0.5 + np.random.rand(periods.shape[0])
         nl = len(lambdas)
         # c_app = self.xr_observed["c_ray_app"]
 
@@ -735,17 +856,35 @@ class Specfem2DSection:
         source = [st.xsource,0]
 
         # Remove periods with no point
-        no_measure = np.isnan(U_app).all(axis=1)
-        U_app = U_app[~no_measure,:]
+        station_mask = ~np.isnan(U_app).all(axis=1).values
+        U_app = U_app[station_mask,:]
         # c_app = c_app[~no_measure,:]
-        receivers = receivers[:,~no_measure]
+        receivers = receivers[:,station_mask]
+        if np.size(ref_u_kms) != 1:
+            ref_u_kms = np.asarray(ref_u_kms, dtype=float)
+            if ref_u_kms.ndim == 1 and ref_u_kms.size == station_mask.size:
+                ref_u_kms = ref_u_kms[station_mask]
+            elif ref_u_kms.ndim == 2:
+                if ref_u_kms.shape[0] == station_mask.size:
+                    ref_u_kms = ref_u_kms[station_mask, :]
+                elif ref_u_kms.shape[1] == station_mask.size:
+                    ref_u_kms = ref_u_kms[:, station_mask].T
 
         # Remove station with no point
-        no_measure = np.isnan(U_app).any(axis=0)
-        U_app = U_app[:,~no_measure]
-        periods = periods[~no_measure]
+        period_mask = ~np.isnan(U_app).any(axis=0).values
+        U_app = U_app[:,period_mask]
+        periods = periods[period_mask]
         if np.size(ref_u_kms) != 1:
-            ref_u_kms = ref_u_kms[~no_measure]
+            ref_u_kms = np.asarray(ref_u_kms, dtype=float)
+            if ref_u_kms.ndim == 1 and ref_u_kms.size == period_mask.size:
+                ref_u_kms = ref_u_kms[period_mask]
+            elif ref_u_kms.ndim == 2:
+                if ref_u_kms.shape[1] == period_mask.size:
+                    ref_u_kms = ref_u_kms[:, period_mask]
+                elif ref_u_kms.shape[0] == period_mask.size:
+                    ref_u_kms = ref_u_kms[period_mask, :].T
+                else: raise ValueError('Dimension of ref_u_kms unrecognised')
+            else: raise ValueError('Dimension of ref_u_kms unrecognised')
 
         # c_app = c_app[:,~no_measure]
         U = list()
@@ -783,26 +922,29 @@ class Specfem2DSection:
         cmap = cm.get_cmap('jet')
         for i,l in enumerate(lambdas):
             if i != ind_lambda:
-                ax.plot(periods,np.array(U)[i,-1,:].T,label=f'_lambda= {lambdas[i]:0.01}',c=cmap(norm(l)),alpha=.1)
+                ax.plot(periods,np.array(U)[i,indsta,:].T,label=f'_lambda= {lambdas[i]:0.01}',c=cmap(norm(l)),)#alpha=.1)
             else:
-                ax.plot(periods,np.array(U)[i,-1,:].T,label=f'_lambda= {lambdas[i]:0.01}',c=cmap(norm(l)),alpha=1)
-        ax.plot(ds.periods,ds.isel(x=0).U_ray,'k--',label='Theory')
-        ax.plot(periods,U_app.T[:,receiv_ignore:-1],'C4--')
-        ax.plot(periods,U_app.T[:,-1],'C4--',label='Observation')
+                ax.plot(periods,np.array(U)[i,indsta,:].T,label=f'_lambda= {lambdas[i]:0.01}',c=cmap(norm(l)),)#alpha=1)
+        ax.plot(ds.periods,ds.isel(x=indsta).U_ray,'k--',label='Theory')
+        # ax.plot(periods,U_app.T[:,receiv_ignore:-1],'C4--')
+        ax.plot(periods,U_app.T[:,indsta],'C4--',label='Observation')
         if np.size(ref_u_kms)==1:
-            ax.plot(periods,ref_u_kms*np.ones_like(periods),'r--',label='Starting point')
+            ax.plot(periods,ref_u_kms*np.ones_like(periods),'r--',label='Starting point (scalar)')
         else:
-            ax.plot(periods,ref_u_kms,'r--',label='Starting point')
+            try:
+                ax.plot(periods,ref_u_kms[indsta, :],'r--',label='Starting point (vector)')
+            except Exception:pass
         plt.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap),ax=ax,label='lambda',)
         ax.set_ylabel('Group velocity (km/s)')
         ax.set_xlabel('periods (s)')
         ax.set_xlim(periods[0],periods[-1],)
-        plt.title('Inversed group velocity at the furthest station')
+        plt.title(f'Inversed group velocity at station nb{indsta}')
         if xlims:
             ax.set_ylim(*xlims)
         if ylims:
             ax.set_ylim(*ylims)
         ax.legend()
+        fig.tight_layout()
 
     
     def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
@@ -1113,7 +1255,7 @@ class Specfem2DSection:
         fig.savefig(outfile+'.png',dpi=500)
         fig.savefig(outfile+'.pdf',dpi=500)
 
-    def plot_site_terms(self,indexs = (0,10,20,30,40,50,59),output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_site_terms(self,nbind = 5,output_format = '/Users/mantle8/run_specfem2d/{}/'):
         dss = self.xr_observed
         ds = self.xr_results
         run_name = ds.attrs['run_name']
@@ -1121,6 +1263,8 @@ class Specfem2DSection:
         fig,axs = plt.subplots(2,sharex=True)
         dss = self.xr_observed
         ds = self.xr_results
+        indexs = np.floor(np.linspace(0,dss.x.size-1,nbind))
+        indexs = [int(i) for i in indexs]
         for ind in indexs:
             # if ind < 30: color = 'blue'
             # else: color = 'orange'
@@ -1128,9 +1272,9 @@ class Specfem2DSection:
             axs[0].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).S_ray_vert,c=color,s=2,)#label=f'{ind}')
             axs[1].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).S_ray_horz,c=color,s=2,)#label=f'{ind}')
         axs[0].plot(ds.isel(x=0).periods,ds.isel(x=0).S_ray_vert,label='hard rock')
-        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=59).S_ray_vert,label='bassin')
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=-1).S_ray_vert,label='bassin')
         axs[1].plot(ds.isel(x=0).periods,ds.isel(x=0).S_ray_horz,label='hard rock')
-        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=59).S_ray_horz,label='bassin')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=-1).S_ray_horz,label='bassin')
         for ax in axs:
             ax.set_ylim(-2e-6,2E-5)
             ax.set_xlim(0,1.5)
@@ -1142,22 +1286,24 @@ class Specfem2DSection:
         fig.savefig(outfile+'.pdf',dpi=500)
         return fig,axs
 
-    def plot_amplifications(self,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_amplifications(self,nbind = 5,output_format = '/Users/mantle8/run_specfem2d/{}/'):
         dss = self.xr_observed
         ds = self.xr_results
         run_name = ds.attrs['run_name']
         outfile = f"{output_format.format(run_name)}amplification_vs_period"
         fig,axs = plt.subplots(2)
-        for ind in (0,10,20,30,40,50,59):
+        indexs = np.floor(np.linspace(0,dss.x.size-1,nbind))
+        indexs = [int(i) for i in indexs]
+        for ind in indexs:
             # if ind < 30: color = 'blue'
             # else: color = 'orange'
             color = 'orange'
             axs[0].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).ampl_ray_v,c=color,s=5,)#label=f'{ind}',)
             axs[1].scatter(dss.isel(x=ind).periods,dss.isel(x=ind).ampl_ray_h,c=color,s=5,)#marker='^',label=f'{ind}',)
         axs[0].plot(ds.isel(x=0).periods,ds.isel(x=0).TR_vert,label='hard rock')
-        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=59).TR_vert,label='Bassin')
+        axs[0].plot(ds.isel(x=0).periods,ds.isel(x=-1).TR_vert,label='Bassin')
         axs[1].plot(ds.isel(x=0).periods,ds.isel(x=0).TR_horz,label='hard rock')
-        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=59).TR_horz,label='bassin')
+        axs[1].plot(ds.isel(x=0).periods,ds.isel(x=-1).TR_horz,label='bassin')
         for ax in axs:
             ax.set_ylim(0.8,2)
             ax.set_xlim(0,1.5)
