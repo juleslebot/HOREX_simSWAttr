@@ -1,0 +1,22 @@
+name: ftan
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - matplotlib
+  - pandas
+  - xarray
+  - netcdf4
+  - obspy
+  - pillow
+  - numba
+  - tqdm
+  - imageio
+  - ipykernel
+  - jupyterlab
+  - pip
+  - pip:
+      - -e .
+      - pyprop8

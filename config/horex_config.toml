@@ -1,0 +1,56 @@
+# HOREX simSWAttr local configuration.
+#
+# This file is intentionally small and editable. Use "~" or environment
+# variables instead of machine-specific absolute paths when sharing the repo.
+# Override the file location at runtime with:
+#
+#   export HOREX_CONFIG=<another_horex_config.toml>
+
+[paths]
+# Archived SPECFEM2D runs. Each run is expected under:
+#   <run_root>/<RUN_NAME>/DATA
+#   <run_root>/<RUN_NAME>/OUTPUT_FILES
+run_root = "~/run_specfem2d"
+
+# Where netCDF files, SWAMP npz files, and plots are written.
+# Keep this equal to run_root unless you deliberately separate data and figures.
+output_root = "~/run_specfem2d"
+
+# SPECFEM2D source checkout used by core/0_run_specfem.sh.
+specfem2d_root = "~/specfem2D"
+
+[environment]
+# Mamba/conda environment used by the shell wrappers.
+mamba_env = "ftan"
+
+[build]
+cc = "gcc"
+fc = "gfortran"
+mpifc = "mpif90"
+
+# Optional MPI include directory for SPECFEM2D configure.
+# Leave empty if your compiler wrappers already know where MPI headers are.
+mpi_include = ""
+
+[prediction]
+refy = 0
+nbt = 50
+tmin = 0.05
+tmax = 5.0
+tlog = true
+resample_dz_km = 0.1
+
+[aftan]
+nbgauss = 50
+channel = "*"
+vmin = 2.0
+vmax = 3.0
+tmin = 0.05
+tmax = 1.5
+
+[inversion]
+lambda_l = 1.0
+ignore_receiv = 0
+
+[plotting]
+nbind = 5
