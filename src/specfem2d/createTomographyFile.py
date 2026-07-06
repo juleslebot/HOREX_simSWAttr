@@ -99,6 +99,13 @@ import matplotlib.pyplot as plt
 
 show_plot = True
 
+# Handoff note:
+# The constants below define a toy range-dependent model in SPECFEM coordinates
+# and are the first place to edit for new reservoir/basin experiments. All
+# distances are meters. In this script z increases downward in the output grid,
+# so a reservoir whose top is DEPTH_TOP below the surface is written near
+# ``end_z - (DEPTH_TOP + RADIUS)``.
+
 orig_x = -15000     # Min x coordinate (take a small margin)
 orig_z = 0          # Min z coordinate
 end_x  = 15000      # Max x coordinate (take a small margin)
@@ -125,7 +132,7 @@ VS_BAS = 2600
 
 ##################### Set your velocity model below #####################
 
-vs  = np.zeros((nz,nx)) + VS # In that case a fluid will be described : vs = 0 m/s everywhere
+vs  = np.zeros((nz,nx)) + VS
 rho = np.zeros((nz,nx)) + DENSITY # Homogeneous density
 vp  = np.zeros((nz,nx)) + VP # We will fill that array. !!WARNING!! if you want 2D variations you have to replace that by a 2D array.
 
@@ -134,6 +141,9 @@ z = np.linspace(orig_z,end_z,nz)
 
 xz = np.meshgrid(x,z)
 
+# Basin and reservoir masks are intentionally simple geometric objects. The
+# values assigned inside each mask are constant, which keeps interpretation of
+# amplification/dispersion anomalies easier during sensitivity tests.
 z_res = end_z - DEPTH_BAS
 basin = (xz[1] >= z_res) * (xz[0] >= orig_x + (end_x - orig_x)*0.25)
 rho[basin] = RHO_BAS

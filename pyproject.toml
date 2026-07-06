@@ -8,22 +8,28 @@ version = "0.1.0"
 description = "Workflow tools for HOREX synthetic surface-wave attributes."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
 authors = [{ name = "Mantle8" }]
 dependencies = [
   "matplotlib",
+  "netcdf4",
+  "numba",
   "numpy",
+  "obspy",
+  "pandas",
+  "pillow",
   "scipy",
+  "tqdm",
+  "xarray",
 ]
 
 [project.optional-dependencies]
-io = ["numba", "obspy", "pandas", "pillow", "xarray"]
-surfacewaves = ["disba"]
+io = ["numba", "obspy", "pandas", "pillow", "xarray", "netcdf4"]
+surfacewaves = []
 synthetics = ["pyprop8"]
 dev = ["pytest", "ruff", "jupyter"]
 all = [
-  "disba",
   "jupyter",
+  "netcdf4",
   "numba",
   "obspy",
   "pandas",
@@ -32,16 +38,13 @@ all = [
   "xarray",
 ]
 
-[project.scripts]
-horex = "horex_simswattr.workflow.cli:main"
-
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["horex_simswattr*"]
-namespaces = false
+include = ["SWanalyz*", "SWAttriSynth*", "aftan*", "cpt_files*", "disba_modified*", "specfem2d*"]
+namespaces = true
 
 [tool.setuptools.package-data]
-horex_simswattr = ["**/*.cpt", "**/*.f", "**/*.c", "**/*.h", "**/*.so", "**/*.txt", "**/*.dat", "**/*.conf", "**/*.pyf", "**/*.sh"]
+"*" = ["**/*.cpt", "**/*.f", "**/*.c", "**/*.h", "**/*.so", "**/*.txt", "**/*.dat", "**/*.conf", "**/*.pyf", "**/*.sh", "**/*.xyz", "**/*.png"]
 
 [tool.ruff]
 line-length = 120

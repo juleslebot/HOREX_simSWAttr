@@ -4,9 +4,24 @@ set -euo pipefail
 # INPUT: run name (-n), Par_file/config (-c), SOURCE file (-s), mesh/model file or directory (-m), CPUs (-p)
 # OUTPUT: SPECFEM2D DATA and OUTPUT_FILES copied to ${SAVE_DIRECTORY}/${RUN_NAME}
 
-ENV_NAME="${SPECFEM_ENV:-}"
-SPECFEM_DIRECTORY="${SPECFEM_DIRECTORY:-$HOME/specfem2d}"
-SAVE_DIRECTORY="${SAVE_DIRECTORY:-$HOME/run_specfem2d}"
+PYTHON="${PYTHON:-python}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
+
+CONFIG_PATH="${HOREX_CONFIG:-$PROJECT_ROOT/config/horex_config.toml}"
+
+config_value() {
+    "$PYTHON" -m SWanalyz.config value "$1" --config "$CONFIG_PATH"
+}
+
+config_path() {
+    "$PYTHON" -m SWanalyz.config path "$1" --config "$CONFIG_PATH"
+}
+
+ENV_NAME="${SPECFEM_ENV:-${HOREX_ENV:-$(config_value environment.mamba_env)}}"
+SPECFEM_DIRECTORY="${SPECFEM_DIRECTORY:-$(config_path paths.specfem2d_root)}"
+SAVE_DIRECTORY="${SAVE_DIRECTORY:-$(config_path paths.run_root)}"
 NB_CPU=1
 
 RUN_NAME=""
@@ -21,10 +36,11 @@ Usage: $(basename "$0") -n RUN_NAME [-c PAR_FILE] [-s SOURCE_FILE] [-m MESH_FILE
 
 Environment overrides:
   SPECFEM_ENV          Optional mamba environment to activate.
-  SPECFEM_DIRECTORY   SPECFEM2D checkout. Default: $HOME/specfem2d
-  SAVE_DIRECTORY      Output archive root. Default: $HOME/run_specfem2d
-  CC, FC, MPIFC       Compilers. Defaults: gcc, gfortran, mpif90
-  MPI_INC             MPI include directory. Default: /opt/homebrew/Cellar/open-mpi/5.0.9/include
+  HOREX_CONFIG         Workflow TOML config. Default: config/horex_config.toml
+  SPECFEM_DIRECTORY   SPECFEM2D checkout. Default: config paths.specfem2d_root
+  SAVE_DIRECTORY      Output archive root. Default: config paths.run_root
+  CC, FC, MPIFC       Compilers. Defaults: config build.cc/fc/mpifc
+  MPI_INC             MPI include directory. Default: config build.mpi_include
 EOF
 }
 
@@ -40,6 +56,9 @@ need_command() {
 make_absolute_path() {
     local path="$1"
 
+    if [[ "$path" == "~" || "$path" == "~/"* ]]; then
+        path="${path/#\~/$HOME}"
+    fi
     if [[ "$path" == /* ]]; then
         printf '%s\n' "$path"
     else
@@ -116,10 +135,10 @@ if [[ -n "$ENV_NAME" ]]; then
     echo "Activated mamba environment: $ENV_NAME"
 fi
 
-CC_BIN="${CC:-gcc}"
-FC_BIN="${FC:-gfortran}"
-MPIFC_BIN="${MPIFC:-mpif90}"
-MPI_INC="${MPI_INC:-/opt/homebrew/Cellar/open-mpi/5.0.9/include}"
+CC_BIN="${CC:-$(config_value build.cc)}"
+FC_BIN="${FC:-$(config_value build.fc)}"
+MPIFC_BIN="${MPIFC:-$(config_value build.mpifc)}"
+MPI_INC="${MPI_INC:-$(config_path build.mpi_include)}"
 
 need_command "$CC_BIN"
 need_command "$FC_BIN"
@@ -149,8 +168,12 @@ configure_args=()
 if (( NB_CPU > 1 )); then
     configure_args+=(--with-mpi)
 fi
+configure_env=("CC=$CC_BIN" "FC=$FC_BIN" "MPIFC=$MPIFC_BIN")
+if [[ -n "$MPI_INC" ]]; then
+    configure_env+=("MPI_INC=$MPI_INC")
+fi
 
-./configure "${configure_args[@]}" CC="$CC_BIN" FC="$FC_BIN" MPIFC="$MPIFC_BIN" MPI_INC="$MPI_INC"
+./configure "${configure_args[@]}" "${configure_env[@]}"
 make clean
 make -j2 all
 

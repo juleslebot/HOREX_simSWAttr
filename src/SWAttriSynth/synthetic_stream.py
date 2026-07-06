@@ -1,3 +1,12 @@
+"""ObsPy helpers for SPECFEM2D synthetic seismograms.
+
+``stream_synth`` keeps the SPECFEM traces, receiver geometry, source spectrum,
+and run diagnostics together. It is the observation side of the workflow:
+traces are passed through AFTAN, then the measured apparent velocities,
+amplitudes, and horizontal/vertical amplitude ratios are compared with the
+1-D predictions from :mod:`SWanalyz.SW1dAnalyzer`.
+"""
+
 import os
 import matplotlib.pyplot as plt
 import glob
@@ -13,13 +22,29 @@ from scipy.interpolate import CubicSpline
 from scipy.integrate import cumulative_trapezoid as cumtrapz
 
 from aftan import pyaftan as aftan
+from SWanalyz.config import get_path
 from SWAttriSynth.synthetic_trace import ftan_synth
 
 class stream_synth(obs.Stream):
+    """ObsPy ``Stream`` subclass with SPECFEM2D run metadata attached.
+
+    Parameters
+    ----------
+    run_name
+        Name of the archived run under ``base_dir``.
+    traces
+        Existing traces to wrap. This path is mainly used by ``select`` so the
+        copied stream keeps the same metadata.
+    component
+        SPECFEM component glob, for example ``"*"`` or ``"CX*"``.
+    base_dir
+        Directory containing archived runs. If omitted, the value comes from
+        ``config/horex_config.toml``.
+    """
 
     # INTERNAL USE ROUTINES
 
-    def __init__(self, run_name=None, traces=None, component="*", base_dir="~/run_specfem2d"):
+    def __init__(self, run_name=None, traces=None, component="*", base_dir=None):
         self.component = None
         if traces:
             super().__init__(traces=traces)
@@ -30,7 +55,8 @@ class stream_synth(obs.Stream):
             pass
         else: raise TypeError(f"stream_synth.__init__() expect one of the following keyword argument 'run_name' or 'traces'.")
         self.RUN_NAME = run_name
-        self.base_dir = os.path.expanduser(os.path.join(base_dir, run_name))
+        base_dir = get_path("run_root") if base_dir is None else base_dir
+        self.base_dir = os.path.expanduser(os.path.join(str(base_dir), run_name))
         self.output_dir = os.path.join(self.base_dir, "OUTPUT_FILES")
         self.data_dir = os.path.join(self.base_dir, "DATA")
         self.sismo_paths = sorted(glob.glob(os.path.join(self.output_dir, f"*.{component}.semd")))
@@ -127,6 +153,14 @@ class stream_synth(obs.Stream):
         return materials
 
     def _init_source(self):
+        """Read SPECFEM SOURCE and source-time-function diagnostics.
+
+        For Ricker sources (``time_function_type == 1``), SPECFEM writes the
+        actual source pulse in ``plot_source_time_function.txt``. The analytic
+        Ricker spectrum is rescaled to that file at ``f0`` so pyprop8
+        validation and spectrum plots use the same amplitude convention as the
+        SPECFEM run.
+        """
         source_data = np.loadtxt(self.source_time_path)
         self.source_t = source_data[:, 0]
         self.source_h = source_data[:, 1]
@@ -301,7 +335,8 @@ class stream_synth(obs.Stream):
         raw_H = tr_H.copy().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True)
         pmf_Z = raw_Z.get_pmf_waveform().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True).slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
         pmf_H = raw_H.get_pmf_waveform().filter(type='bandpass',freqmin=f_hp,freqmax=f_lp,zerophase=True).slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
-        # Be caution: slicing the raw traces before applying ".get_pmf_waveform fucks" everythings up
+        # Keep slicing after the phase-matched waveform extraction; slicing
+        # first changes the phase reference used by get_pmf_waveform().
         raw_Z = raw_Z.slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
         raw_H = raw_H.slice(starttime=tr_Z.stats.starttime+t_start,endtime=tr_Z.stats.starttime+t_end)
         t_raw = raw_Z.times()
@@ -320,6 +355,19 @@ class stream_synth(obs.Stream):
         return t_raw, raw_H, raw_Z, t_pmf, pmf_H, pmf_Z, H_hat, Z_hat, HoverV_hilb, f, H_tilde, Z_tilde, HoverV_fft
 
     def compute_SW_attrs(self,ind_trX,ind_trZ,ds,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
+        """Run AFTAN on one horizontal/vertical trace pair.
+
+        ``predV`` provides a predicted phase-velocity guide curve from the
+        1-D model, which helps AFTAN select the fundamental branch. The
+        ``vmin``/``vmax`` and ``tmin``/``tmax`` bounds should bracket the
+        expected arrival window; too wide a window can lock onto noise, while
+        too narrow a window can clip the real dispersive packet.
+
+        The returned ``ell`` is the horizontal/vertical amplitude ratio on the
+        horizontal period axis. X and Z AFTAN picks do not always land on
+        exactly the same periods, so the vertical amplitude is interpolated in a
+        duplicate-safe way before division.
+        """
         predV = np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=ind_trX//2).values)).T
         predV = predV[~np.isnan(predV[:,1]),:]
         fpX = self._make_aftan(ind_trX,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
@@ -342,6 +390,13 @@ class stream_synth(obs.Stream):
 
     @staticmethod
     def _unique_period_values(periods, values):
+        """Sort period samples and collapse duplicate periods by averaging.
+
+        AFTAN can emit repeated period picks near poorly constrained bands.
+        Interpolators such as ``CubicSpline`` require a strictly increasing
+        coordinate, so this helper makes the period axis safe before any
+        resampling.
+        """
         periods = np.asarray(periods, dtype=float)
         values = np.asarray(values, dtype=float)
         mask = np.isfinite(periods) & np.isfinite(values)
@@ -363,6 +418,7 @@ class stream_synth(obs.Stream):
 
     @staticmethod
     def _amplitude_ratio_on_periods(perX, AX, perZ, AZ):
+        """Compute ``AX / AZ`` after aligning vertical amplitudes to ``perX``."""
         perX = np.asarray(perX, dtype=float)
         AX = np.asarray(AX, dtype=float)
         perZ = np.asarray(perZ, dtype=float)

@@ -1,16 +1,30 @@
+"""pyprop8 reference synthetics for simple 1-D validation runs.
+
+This module is optional. It generates synthetics from the same 1-D reference
+column used by the DISBA predictions, so it is useful for checking whether a
+strange measurement comes from SPECFEM setup, AFTAN picking, source spectrum, or
+the theoretical 1-D prediction.
+"""
+
 import pyprop8 as pp
 from pyprop8.utils import rtf2xyz, make_moment_tensor,stf_trapezoidal, stf_ricker
 import numpy as np
 import matplotlib.pyplot as plt
 import obspy as obs
-import os
 import pandas as pd
 from aftan import pyaftan as aftan
+from SWanalyz.config import output_directory
 
 class pyprop_generator():
+    """Generate and cache pyprop8 seismograms on the SPECFEM receiver line."""
+
     def __init__(self,run_name,model_section,st_specfem,nt,dt,source_central_freq,
-                 source_type='ricker',force_update=False):
+                 source_type='ricker',force_update=False,output_root=None):
         self.run_name = run_name
+        self.run_dir = output_directory(run_name, root=output_root)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        self.stream_path = self.run_dir / "pyprop8.stream.mseed"
+        self.station_path = self.run_dir / "pyprop8.station_X_Y.csv"
         self.model = self._init_model(model_section)
         self.receivers = self._init_station(st_specfem)
         self.source, self.source_spectrum = self._init_source(st_specfem,source_central_freq,source_type)
@@ -19,6 +33,7 @@ class pyprop_generator():
 
     @staticmethod
     def _init_model(sect):
+        """Use the first SPECFEM column as a horizontally layered reference."""
         model = sect.build_layered_model(0,0)
         model_array = np.vstack((model.thickness_km,model.vp_kms,model.vs_kms,model.rho_gcc))
         model_array = model_array.T
@@ -34,6 +49,7 @@ class pyprop_generator():
     
     @staticmethod
     def _init_source(st,source_central_freq,source_type='ricker'):
+        """Convert the SPECFEM moment tensor/source position to pyprop8 units."""
         f0 = source_central_freq
         mxx = st.source_params['Mxx']
         mzz = st.source_params['Mzz']
@@ -50,7 +66,8 @@ class pyprop_generator():
         source_y = 0
         source_depth = (st.height - st.zsource)/1000
 
-        # IT WOULD BE CLEVER TO SYNCRONIZE WITH SPECFEM USING THE SAME ORIGIN FOR TIME, INSTEAD OF THE LATER RESYNCRONIZATION I'M DOING NOW
+        # SPECFEM and pyprop8 do not share an exact time origin here; plots
+        # later align the traces by cross-correlation when needed.
         time = st.source_t[0] # The time origin is arbitrary, so we assume that it coincides with the event time.
         if source_type == 'ricker':
             source_spectrum = lambda w: w**2/2/np.pi**(2.5)/f0**3 * np.exp(-w**2/4/np.pi**2/f0**2)
@@ -58,7 +75,8 @@ class pyprop_generator():
         return pp.PointSource(source_x,source_y,source_depth,mt_xyz,point_force,time), source_spectrum
     
     def _compute(self,nt,dt,kmin=0.01,kmax=50.0,nk=2500,force_update=False):
-        if not os.path.exists(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed") or force_update:
+        """Run pyprop8 unless the cached MiniSEED file already exists."""
+        if not self.stream_path.exists() or force_update:
             time, seismograms = pp.compute_seismograms(
                 self.model, self.source, self.receivers, nt, dt,
                 source_time_function=self.source_spectrum,
@@ -73,7 +91,7 @@ class pyprop_generator():
         pass
 
     def _make_stream(self,st_specfem,force_update=False):
-        if not os.path.exists(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed") or force_update:
+        if not self.stream_path.exists() or force_update:
             pyprop_st = obs.Stream()
 
             comps = ['X','Y','Z']
@@ -101,14 +119,13 @@ class pyprop_generator():
                     }
                     pyprop_st += aftan.aftantrace(data=self.seismograms[i,j,:],header=stats)
 
-            pyprop_st.write(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed")
+            pyprop_st.write(str(self.stream_path))
             df = pd.DataFrame(np.hstack(self.receivers.as_xy()),index=[f'S{i+1:04}' for i in range(self.seismograms.shape[0])],columns=('x','y'))
             df['dist'] = df.x - st_specfem.xsource/1000
-            df.to_csv(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.station_X_Y.csv",index_label='station')
+            df.to_csv(self.station_path,index_label='station')
         else : 
-            station_x_y = pd.read_csv(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.station_X_Y.csv")
-            # source_arr = np.loadtxt(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.source_X_Y_Z.txt")
-            pyprop_st = obs.read(f"/Users/mantle8/run_specfem2d/{self.run_name}/pyprop8.stream.mseed")
+            station_x_y = pd.read_csv(self.station_path)
+            pyprop_st = obs.read(str(self.stream_path))
             for i,tr in enumerate(pyprop_st): 
                 d = station_x_y[station_x_y.station==tr.stats.station].dist.values[0]
                 tr.stats.distance = d

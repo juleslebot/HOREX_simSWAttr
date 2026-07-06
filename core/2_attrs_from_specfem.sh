@@ -6,15 +6,34 @@ set -euo pipefail
 # Output:
 #   Figures and netCDF with observed and predicted attribute values.
 
-ENV="${ATTRS_ENV:-ftan}"
 PYTHON="${PYTHON:-python}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PYTHON_SCRIPT="$SCRIPT_DIR/2_attrs_from_specfem.py"
+export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
+
+CONFIG_PATH="${HOREX_CONFIG:-$PROJECT_ROOT/config/horex_config.toml}"
+
+config_value() {
+    "$PYTHON" -m SWanalyz.config value "$1" --config "$CONFIG_PATH"
+}
+
+config_path() {
+    "$PYTHON" -m SWanalyz.config path "$1" --config "$CONFIG_PATH"
+}
+
+ENV="${ATTRS_ENV:-${HOREX_ENV:-}}"
 
 RUN_NAME=""
 REFX=""
 REFY=""
 NBGAUSS=""
+VMIN=""
+VMAX=""
+TMIN=""
+TMAX=""
+LAMBDA_L=""
+IGNORE_RECEIV=""
 TSTART=""
 TEND=""
 CHANNEL=""
@@ -32,16 +51,23 @@ Usage:
 Options:
   -n, --name RUN_NAME          SPECFEM run name.
   -x, --refx REFX              X index for reference site.
-  -y, --refy REFY              Y index for reference site. Python default: 0.
-      --nbgauss NBGAUSS        Number of Gaussian filters. Python default: 50.
+  -y, --refy REFY              Y index for reference site. Default: config prediction.refy.
+      --nbgauss NBGAUSS        Number of Gaussian filters. Default: config aftan.nbgauss.
+      --vmin VMIN              Minimum AFTAN velocity in km/s. Default: config aftan.vmin.
+      --vmax VMAX              Maximum AFTAN velocity in km/s. Default: config aftan.vmax.
+      --tmin TMIN              Minimum AFTAN period. Default: config aftan.tmin.
+      --tmax TMAX              Maximum AFTAN period. Default: config aftan.tmax.
+      --lambda_l VALUE         Local inversion damping or l_curve. Default: config inversion.lambda_l.
+      --ignore_receiv N        Near-source receivers ignored. Default: config inversion.ignore_receiv.
       --tstart TSTART          Start time for ellipticity window.
       --tend TEND              End time for ellipticity window.
-      --channel CHANNEL        SPECFEM channel selector. Python default: '*'.
+      --channel CHANNEL        SPECFEM channel selector. Default: config aftan.channel.
       --indplot INDPLOT        Station index for diagnostic plots.
-      --source_root PATH       SPECFEM save directory. Python default: /Users/mantle8/run_specfem2d.
-      --output_root PATH       Directory for figures and netCDF. Python default: /Users/mantle8/run_specfem2d.
+      --source_root PATH       SPECFEM save directory. Default: config paths.run_root.
+      --output_root PATH       Directory for figures and netCDF. Default: config paths.output_root.
+      --config PATH            Workflow TOML config. Default: HOREX_CONFIG or config/horex_config.toml.
       --no-input-check         Skip preflight check for prediction netCDF.
-  -e, --env ENV                Mamba environment. Default: $ENV.
+  -e, --env ENV                Mamba environment. Default: config environment.mamba_env.
   -h, --help                   Show this help.
 EOF
 }
@@ -80,6 +106,36 @@ while [[ $# -gt 0 ]]; do
             NBGAUSS="$2"
             shift 2
             ;;
+        --vmin)
+            need_value "$1" "${2:-}"
+            VMIN="$2"
+            shift 2
+            ;;
+        --vmax)
+            need_value "$1" "${2:-}"
+            VMAX="$2"
+            shift 2
+            ;;
+        --tmin)
+            need_value "$1" "${2:-}"
+            TMIN="$2"
+            shift 2
+            ;;
+        --tmax)
+            need_value "$1" "${2:-}"
+            TMAX="$2"
+            shift 2
+            ;;
+        --lambda_l|--lambda-l)
+            need_value "$1" "${2:-}"
+            LAMBDA_L="$2"
+            shift 2
+            ;;
+        --ignore_receiv|--ignore-receiv)
+            need_value "$1" "${2:-}"
+            IGNORE_RECEIV="$2"
+            shift 2
+            ;;
         --tstart)
             need_value "$1" "${2:-}"
             TSTART="$2"
@@ -108,6 +164,11 @@ while [[ $# -gt 0 ]]; do
         --output_root|--output-root)
             need_value "$1" "${2:-}"
             OUTPUT_ROOT="$2"
+            shift 2
+            ;;
+        --config)
+            need_value "$1" "${2:-}"
+            CONFIG_PATH="$2"
             shift 2
             ;;
         --no-input-check)
@@ -158,8 +219,12 @@ if [[ -n "$INDPLOT" ]]; then
 fi
 [[ -f "$PYTHON_SCRIPT" ]] || die "Python script not found: $PYTHON_SCRIPT"
 
-effective_source_root="${SOURCE_ROOT:-/Users/mantle8/run_specfem2d}"
-effective_output_root="${OUTPUT_ROOT:-/Users/mantle8/run_specfem2d}"
+if [[ -z "$ENV" ]]; then
+    ENV="$(config_value environment.mamba_env)"
+fi
+
+effective_source_root="${SOURCE_ROOT:-$(config_path paths.run_root)}"
+effective_output_root="${OUTPUT_ROOT:-$(config_path paths.output_root)}"
 source_run_dir="$effective_source_root/$RUN_NAME"
 prediction_nc="$effective_output_root/$RUN_NAME/dispertion_pred_refx$REFX.netcdf"
 legacy_prediction_nc="$effective_output_root/$RUN_NAME/dispertion_refx$REFX.netcdf"
@@ -185,12 +250,30 @@ echo "Successfully activated $ENV"
 command -v "$PYTHON" >/dev/null 2>&1 || die "Python command not found: $PYTHON"
 PYTHON_CMD="$(command -v "$PYTHON")"
 
-python_args=("$RUN_NAME" "$REFX")
+python_args=("$RUN_NAME" "$REFX" --config "$CONFIG_PATH")
 if [[ -n "$REFY" ]]; then
     python_args+=(--refy "$REFY")
 fi
 if [[ -n "$NBGAUSS" ]]; then
     python_args+=(--nbgauss "$NBGAUSS")
+fi
+if [[ -n "$VMIN" ]]; then
+    python_args+=(--vmin "$VMIN")
+fi
+if [[ -n "$VMAX" ]]; then
+    python_args+=(--vmax "$VMAX")
+fi
+if [[ -n "$TMIN" ]]; then
+    python_args+=(--tmin "$TMIN")
+fi
+if [[ -n "$TMAX" ]]; then
+    python_args+=(--tmax "$TMAX")
+fi
+if [[ -n "$LAMBDA_L" ]]; then
+    python_args+=(--lambda_l "$LAMBDA_L")
+fi
+if [[ -n "$IGNORE_RECEIV" ]]; then
+    python_args+=(--ignore_receiv "$IGNORE_RECEIV")
 fi
 if [[ -n "$TSTART" ]]; then
     python_args+=(--tstart "$TSTART")

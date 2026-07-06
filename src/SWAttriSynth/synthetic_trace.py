@@ -1,3 +1,11 @@
+"""Small FTAN diagnostic helper for individual synthetic traces.
+
+The production attribute extraction uses the bundled AFTAN implementation in
+``synthetic_stream.stream_synth``. This class is useful when debugging one
+trace by hand: it applies a Gaussian filter bank, stores the time-frequency
+matrix, and plots envelope maxima as a quick group-velocity diagnostic.
+"""
+
 import obspy as obs
 import matplotlib.pyplot as plt
 import numpy as np
@@ -7,7 +15,10 @@ from aftan import pyaftan as aftan
 
 
 class ftan_synth():
+    """Manual Gaussian-filter FTAN view of a single ObsPy trace."""
+
     def __init__(self, tr, decim=1, sec_pad_before=2.5, sec_pad_after=30):
+        """Copy, optionally decimate, and zero-pad a trace before FFT filtering."""
         self.decim = decim
         self.fs = tr.stats.sampling_rate / self.decim
         self.dt = 1 / self.fs
@@ -31,6 +42,12 @@ class ftan_synth():
         self.t = np.arange(self.nfft) * self.dt
 
     def gaussian_filter(self, freq0, std_scale=50):
+        """Frequency-domain Gaussian centered on ``freq0``.
+
+        The bandwidth is controlled by ``std_scale`` through
+        ``beta = omega0 / sqrt(std_scale)``. Larger values make the filter
+        narrower in frequency and broader in time.
+        """
         omega0 = 2 * np.pi * freq0
         beta = omega0 / np.sqrt(std_scale)
         prefix = 1 / (np.sqrt(2 * np.pi) * beta)
@@ -50,6 +67,7 @@ class ftan_synth():
         return filtered
 
     def compute_ftan(self, frq_vect, multipro=None):
+        """Build the filter bank and estimate group velocity from envelope peaks."""
         self.frequency_bands = np.asarray(frq_vect, dtype=float)
         if multipro:
             raise NotImplementedError('Multiprocessing is not implemented yet, please choose multipro=None')

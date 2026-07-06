@@ -1,3 +1,20 @@
+"""Surface-wave prediction and observation tools for SPECFEM2D sections.
+
+The code in this module links three approximations used throughout the
+notebooks:
+
+* SPECFEM material files are sampled into vertical 1-D columns.
+* each column is treated as laterally homogeneous for DISBA-style modal
+  quantities;
+* measured apparent velocities are converted back to local velocities with a
+  damped straight-ray slowness inversion.
+
+Those assumptions are deliberately simple. They work well for the half-space
+tests and give a useful first-order diagnostic for smooth structures, but they
+should be revisited when strong 2-D scattering, poor AFTAN picks, or low source
+energy dominate the measurements.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -20,18 +37,13 @@ from scipy.sparse import lil_matrix,eye
 
 from scipy.interpolate import CubicSpline
 from disba_modified import EigenFunction, Ellipticity, GroupDispersion, PhaseDispersion, EllipticitySensitivity, GroupSensitivity, PhaseSensitivity, AmplitudeSensitivity
+from SWanalyz.config import expand_path, get_path, run_directory
 
 try:
     from disba_modified._exception import DispersionError
 except Exception:  # pragma: no cover
     class DispersionError(Exception):
         pass
-
-"""
-Generated using chatGPT, asked for object oriented equivalent to swamp_trans_function.
-30-03-2026, Jules
-"""
-
 
 @dataclass(frozen=True)
 class LayeredModel:
@@ -84,6 +96,8 @@ class Specfem2DSection:
         surface_elevation_m: np.ndarray,
         x_m: np.ndarray,
         run_name: str,
+        run_root: str | os.PathLike[str] | None = None,
+        output_root: str | os.PathLike[str] | None = None,
         resampleX: bool= True,
         resampleZ: bool= False,
         dz: int=100,
@@ -95,6 +109,8 @@ class Specfem2DSection:
         self.depth_m = np.asarray(depth_m, float)
         self.surface_elevation_m = np.asarray(surface_elevation_m, float)
         self.x_m = np.asarray(x_m, float)
+        self.run_root = expand_path(run_root) if run_root is not None else get_path("run_root")
+        self.output_root = expand_path(output_root) if output_root is not None else get_path("output_root")
 
         if self.vp_mps.shape != self.vs_mps.shape or self.vp_mps.shape != self.rho_kgm3.shape:
             raise ValueError("vp, vs and rho cubes must have the same shape")
@@ -114,13 +130,20 @@ class Specfem2DSection:
         pass
 
     @classmethod
-    def from_specfem_proc_files(cls, run_name:str, resampleX=True) -> "Specfem2DSection":
+    def from_specfem_proc_files(
+        cls,
+        run_name: str,
+        resampleX: bool = True,
+        source_root: str | os.PathLike[str] | None = None,
+        output_root: str | os.PathLike[str] | None = None,
+    ) -> "Specfem2DSection":
         """
         Build a depth-referenced section from SPECFEM2D proc*_rho_vp_vs.dat files.
 
         Expected columns are: x, z, rho, vp, vs.
         """
-        filepaths = glob.glob(f'/Users/mantle8/run_specfem2d/{run_name}/DATA/proc*_rho_vp_vs.dat')
+        run_dir = run_directory(run_name, root=source_root)
+        filepaths = glob.glob(str(run_dir / "DATA" / "proc*_rho_vp_vs.dat"))
         mesh = cls._stack_proc_files(filepaths)
         x = mesh[:, 0]
         z = mesh[:, 1]
@@ -161,6 +184,8 @@ class Specfem2DSection:
             surface_elevation_m=surface_elevation,
             x_m=x_grid,
             run_name=run_name,
+            run_root=run_dir.parent,
+            output_root=output_root,
             resampleX=resampleX,
         )
 
@@ -234,10 +259,10 @@ class Specfem2DSection:
 
         return LayeredModel(thickness_km, vp_kms, vs_kms, rho_gcc)
 
-    def _resampleX(self,base_dir="~/run_specfem2d"):
-            base_dir = os.path.expanduser(os.path.join(base_dir, self.run_name))
-            output_dir = os.path.join(base_dir, "OUTPUT_FILES")
-            station_path = os.path.join(output_dir, "output_list_stations.txt")
+    def _resampleX(self,base_dir=None):
+            run_dir = run_directory(self.run_name, root=base_dir or self.run_root)
+            output_dir = run_dir / "OUTPUT_FILES"
+            station_path = output_dir / "output_list_stations.txt"
             self.pos_sta = pd.read_csv(station_path, sep=r"\s+", names=("name", "network", "x", "z"))
 
             indx = list()
@@ -250,10 +275,10 @@ class Specfem2DSection:
             self.x_m = self.pos_sta.x
             pass
 
-    def _downsample(self,base_dir="~/run_specfem2d"):
-        base_dir = os.path.expanduser(os.path.join(base_dir, self.run_name))
-        output_dir = os.path.join(base_dir, "OUTPUT_FILES")
-        station_path = os.path.join(output_dir, "output_list_stations.txt")
+    def _downsample(self,base_dir=None):
+        run_dir = run_directory(self.run_name, root=base_dir or self.run_root)
+        output_dir = run_dir / "OUTPUT_FILES"
+        station_path = output_dir / "output_list_stations.txt"
         self.pos_sta = pd.read_csv(station_path, sep=r"\s+", names=("name", "network", "x", "z"))
 
         indx = list()
@@ -348,15 +373,44 @@ class Specfem2DSection:
                 mapping[(ix, iy)] = signatures[sig]
 
         return unique_indices, mapping
+
+    def _configured_output_dir(
+        self,
+        run_name: str | None = None,
+        subdir: str | None = None,
+        output_root: str | os.PathLike[str] | None = None,
+    ) -> Path:
+        root = expand_path(output_root) if output_root is not None else self.output_root
+        path = root / (run_name or self.run_name)
+        if subdir:
+            path = path / subdir
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     
-    def apply_analyser(self, analyzer:SurfaceWave1DAnalyzer, run_name, ref_ix:int=0, ref_iy:int=0, oudir_format ='/Users/mantle8/run_specfem2d/{}/SWAMP/',force_recompute=True):
+    def apply_analyser(
+        self,
+        analyzer: SurfaceWave1DAnalyzer,
+        run_name,
+        ref_ix: int = 0,
+        ref_iy: int = 0,
+        oudir_format=None,
+        force_recompute=True,
+        output_root: str | os.PathLike[str] | None = None,
+    ):
+        """Compute or reload 1-D predictions for every x-column in the section.
+
+        ``ref_ix``/``ref_iy`` define the reference column used to normalize
+        transfer functions and relative amplification. Identical SPECFEM
+        columns are analyzed only once, then copied back to the full grid to
+        keep the expensive dispersion/eigenfunction calculations manageable.
+        """
         model_ref = self.build_layered_model(ref_ix,ref_iy)
         refR, refL = analyzer.compute_reference(model_ref)
-        outdir = oudir_format.format(run_name)
-        if not os.path.exists(outdir):
-            os.makedirs(outdir)
-        if (len(glob.glob(f'{outdir}/tf_ix*_iy*.npz')) != 0) and not force_recompute:
-            path = glob.glob(f'{outdir}/tf_ix*_iy*.npz')
+        outdir = Path(oudir_format.format(run_name)) if oudir_format is not None else self._configured_output_dir(run_name, "SWAMP", output_root)
+        outdir.mkdir(parents=True, exist_ok=True)
+        cached_paths = glob.glob(str(outdir / "tf_ix*_iy*.npz"))
+        if (len(cached_paths) != 0) and not force_recompute:
+            path = cached_paths
             return self._columns_results2xr(path,analyzer, ref_ix, ref_iy, run_name, refR, refL)
         
         unique_cols, mapping = self.find_unique_columns()
@@ -376,7 +430,7 @@ class Specfem2DSection:
         path = []
         for i,key in enumerate(results_full.keys()):
             ix, iy = key[0], key[1]
-            p = analyzer.save_column_result(result=results_full[key], path=f'{outdir}/tf_ix{ix:04d}_iy{iy:04d}.npz')
+            p = analyzer.save_column_result(result=results_full[key], path=outdir / f"tf_ix{ix:04d}_iy{iy:04d}.npz")
             path.append(p)
 
 
@@ -398,6 +452,16 @@ class Specfem2DSection:
     
     @staticmethod
     def _amplification(ds,ref_R,ref_L):
+        """Return site/reference modal amplification for Love and Rayleigh waves.
+
+        The site term follows the usual energy-flux normalization:
+
+            S_j(T) = u_j(0,T) / sqrt(I_j(T) * U_j(T))
+
+        where ``u_j(0,T)`` is the surface eigenfunction component, ``I_j`` the
+        modal energy integral, and ``U_j`` the group velocity. Relative
+        amplification is simply ``S_site / S_reference`` at each period.
+        """
         ampl_lov = (ds.I0_lov * ds.U_lov)**-.5 * ds.u0_t
         ampl_ray_h = (ds.I0_ray * ds.U_ray)**-.5 * ds.u0_h
         ampl_ray_v = (ds.I0_ray * ds.U_ray)**-.5 * ds.u0_v
@@ -421,7 +485,8 @@ class Specfem2DSection:
             "c_lov", "U_lov", "I0_lov", "u0_t", "TL", "S_love",
         }
         for f in path:
-            ix = int(f.split('/')[-1].split('_')[1][2:])
+            f = Path(f)
+            ix = int(f.name.split('_')[1][2:])
             with np.load(f) as a:
                 columns[ix] = dict()
                 n_periods = a["periods"].shape[0] if "periods" in a.files else None
@@ -516,6 +581,16 @@ class Specfem2DSection:
         return out[0] if squeeze else out
     
     def attach_observation(self,st,refX,n_periods=50,ignore_receiv=0,lambda_l=1,**kwargs):
+        """Measure AFTAN attributes and attach them as an xarray dataset.
+
+        AFTAN returns period-dependent apparent phase/group velocities and
+        amplitudes for each X/Z trace pair. The picks are interpolated to a
+        common period axis, then apparent velocities are converted to local
+        cell velocities by ``_path_vel2loc_vel``. ``lambda_l`` controls that
+        inversion damping; larger values keep the result closer to the
+        reference model, smaller values fit the apparent travel times more
+        aggressively.
+        """
         nx = len(st)//2
         distances = np.empty(nx, dtype=float)
         for i in range(nx):
@@ -773,6 +848,21 @@ class Specfem2DSection:
         return ref_grid
     
     def _path_vel2loc_vel(self,receivers,source,Vavg,ref=2.5,ignore_receiv=0,lambda_reg = 0.2,residual=False):
+        """Invert path-averaged apparent velocities into local velocities.
+
+        For each period, the measured path average is converted to a travel
+        time ``t_i = d_i / Vavg_i``. The straight-ray matrix ``G`` stores how
+        much of ray ``i`` crosses each x-cell, so the forward problem is
+        ``t = G s`` with slowness ``s = 1/v``. We solve only for the anomaly
+        around a reference slowness ``s0``:
+
+            (G.T G + lambda_reg**2 I) ds = G.T (t - G s0)
+
+        This is a damped Tikhonov inversion. It assumes straight paths and
+        weak lateral scattering; chaotic results usually mean that the AFTAN
+        apparent velocities are unreliable, the reference model is too far
+        from the data, or ``lambda_reg`` is too small for the geometry.
+        """
 
         receivers = np.array(receivers).T
         Vavg = np.asarray(Vavg, dtype=float)
@@ -947,10 +1037,15 @@ class Specfem2DSection:
         fig.tight_layout()
 
     
-    def plot_cross_section(self,outfile_format='/Users/mantle8/run_specfem2d/{}/SWAMP/output_matrix.png'):
+    def plot_cross_section(self,outfile_format=None):
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = outfile_format.format(run_name)
+        outfile = (
+            Path(outfile_format.format(run_name))
+            if outfile_format is not None
+            else self._configured_output_dir(run_name, "SWAMP") / "output_matrix.png"
+        )
+        outfile.parent.mkdir(parents=True, exist_ok=True)
 
         fig = plt.figure(figsize=(14,20))
         ax = fig.add_subplot(4,2,1)
@@ -1022,10 +1117,15 @@ class Specfem2DSection:
 
         fig.savefig(outfile)
 
-    def plot_column(self,ix,output_format = '/Users/mantle8/run_specfem2d/{}/SWAMP/SWAmp_profiles'):
+    def plot_column(self,ix,output_format = None):
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = output_format.format(run_name)
+        outfile = (
+            Path(output_format.format(run_name))
+            if output_format is not None
+            else self._configured_output_dir(run_name, "SWAMP") / "SWAmp_profiles"
+        )
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig = plt.figure(figsize=(12,12))
         plt.subplots_adjust(hspace=.35)
 
@@ -1105,13 +1205,17 @@ class Specfem2DSection:
         ax.tick_params(axis='x', colors=color_rho)
         ax.set_xlim(0,4)
 
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
 
-    def plot_sensitivity_period(self,period,ix,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_sensitivity_period(self,period,ix,output_format = None):
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = f"{output_format.format(run_name)}sensitivity_T{period:g}_ix{ix:04d}"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}sensitivity_T{period:g}_ix{ix:04d}")
+        else:
+            outfile = self._configured_output_dir(run_name) / f"sensitivity_T{period:g}_ix{ix:04d}"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig = plt.figure(figsize=(12,12))
         plt.subplots_adjust(hspace=.35)
         model = self.build_layered_model(ix)
@@ -1252,14 +1356,18 @@ class Specfem2DSection:
         ax.set_xlim(1.5,6)
         ax.grid(which='both')
 
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
 
-    def plot_site_terms(self,nbind = 5,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_site_terms(self,nbind = 5,output_format = None):
         dss = self.xr_observed
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = f"{output_format.format(run_name)}site_terms_vs_period"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}site_terms_vs_period")
+        else:
+            outfile = self._configured_output_dir(run_name) / "site_terms_vs_period"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig,axs = plt.subplots(2,sharex=True)
         dss = self.xr_observed
         ds = self.xr_results
@@ -1282,15 +1390,19 @@ class Specfem2DSection:
         axs[0].set_ylabel('Vertical Site term')
         axs[-1].set_ylabel('Horizontal Site term')
         axs[-1].set_xlabel('Period (s)')
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
         return fig,axs
 
-    def plot_amplifications(self,nbind = 5,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_amplifications(self,nbind = 5,output_format = None):
         dss = self.xr_observed
         ds = self.xr_results
         run_name = ds.attrs['run_name']
-        outfile = f"{output_format.format(run_name)}amplification_vs_period"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}amplification_vs_period")
+        else:
+            outfile = self._configured_output_dir(run_name) / "amplification_vs_period"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig,axs = plt.subplots(2)
         indexs = np.floor(np.linspace(0,dss.x.size-1,nbind))
         indexs = [int(i) for i in indexs]
@@ -1312,13 +1424,17 @@ class Specfem2DSection:
         axs[-1].set_ylabel('Horizontal amplification')
         axs[-1].set_xlabel('Period (s)')
         fig.tight_layout()
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
     
-    def plot_vel_section(self,type='c',app=False,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_vel_section(self,type='c',app=False,output_format = None):
         dsss = self.xr_merged
         run_name = self.run_name
-        outfile = f"{output_format.format(run_name)}velocity_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}velocity_period_section_ref{dsss.attrs['ref_site_indexX']}")
+        else:
+            outfile = self._configured_output_dir(run_name) / f"velocity_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig,axs = plt.subplots(nrows=1,ncols=3,figsize=(12,4))
         if type == 'c': title = 'Phase velocity'
         elif type == 'U': title = 'Group velocity'
@@ -1355,14 +1471,18 @@ class Specfem2DSection:
         fig.colorbar(cm,label='Diff')
         ax.invert_yaxis()
         fig.tight_layout()
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
 
 
-    def plot_ell_section(self,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_ell_section(self,output_format = None):
         dsss = self.xr_merged
         run_name = self.run_name
-        outfile = f"{output_format.format(run_name)}ellipticity_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}ellipticity_period_section_ref{dsss.attrs['ref_site_indexX']}")
+        else:
+            outfile = self._configured_output_dir(run_name) / f"ellipticity_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig,axs = plt.subplots(nrows=1,ncols=3,figsize=(12,4))
         fig.suptitle(f'Ellipticity')
 
@@ -1392,14 +1512,18 @@ class Specfem2DSection:
         ax.invert_yaxis()
         fig.tight_layout()
 
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
 
 
-    def plot_amplitude_section(self,output_format = '/Users/mantle8/run_specfem2d/{}/'):
+    def plot_amplitude_section(self,output_format = None):
         dsss = self.xr_merged
         run_name = self.run_name
-        outfile = f"{output_format.format(run_name)}amplification_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        if output_format is not None:
+            outfile = Path(f"{output_format.format(run_name)}amplification_period_section_ref{dsss.attrs['ref_site_indexX']}")
+        else:
+            outfile = self._configured_output_dir(run_name) / f"amplification_period_section_ref{dsss.attrs['ref_site_indexX']}"
+        outfile.parent.mkdir(parents=True, exist_ok=True)
         fig,axs = plt.subplots(nrows=2,ncols=3,figsize=(12,8))
         fig.suptitle(f'Amplification in respect to ref site at x= {self.x_m[dsss.attrs["ref_site_indexX"]]:1.0f}m')
 
@@ -1454,8 +1578,8 @@ class Specfem2DSection:
         ax.invert_yaxis()
 
         fig.tight_layout()
-        fig.savefig(outfile+'.png',dpi=500)
-        fig.savefig(outfile+'.pdf',dpi=500)
+        fig.savefig(str(outfile)+'.png',dpi=500)
+        fig.savefig(str(outfile)+'.pdf',dpi=500)
 
     def plot_attrs(self,st,indX,no_ampl=False):
         ds = self.xr_results
@@ -1628,6 +1752,14 @@ class SurfaceWave1DAnalyzer:
         return aligned
 
     def compute_modal_response(self, model: LayeredModel, *, wave: str, half_inf: bool = False,dc : float = 0.001) -> ModalResult:
+        """Compute dispersion, eigenfunction amplitudes, and modal integrals.
+
+        DISBA gives phase/group dispersion and eigenfunctions for a single
+        layered model. The returned integral is the depth integral used in the
+        energy-flux normalization of amplitudes: Rayleigh uses ``ur**2+uz**2``,
+        Love uses ``uu**2``. Densities are converted from g/cm3 to kg/m3 and
+        depths from km to m inside the integral.
+        """
         thk = np.asarray(model.thickness_km, float)
         vp = np.asarray(model.vp_kms, float)
         vs = np.asarray(model.vs_kms, float)
@@ -1654,6 +1786,9 @@ class SurfaceWave1DAnalyzer:
         rho = gd.density
 
         if self.resample_dz_km:
+            # Thin layers can make the eigenfunction normalization noisy. A
+            # fixed dz smooths the numerical quadrature without changing the
+            # long-period physics too much.
             for operator in (gd, pd, ef):
                 operator.resample(self.resample_dz_km)
             if ell is not None:
@@ -1698,6 +1833,7 @@ class SurfaceWave1DAnalyzer:
                 try:
                     eigen = ef(period, mode=0, wave="rayleigh")
                     try:
+                        # I0_R = integral rho(z) * (ur(z)^2 + uz(z)^2) dz.
                         integral[i] = float(np.trapezoid(rho*1E+3 * (eigen.ur ** 2 + eigen.uz ** 2), depth*1E+3))
                     except AttributeError:  # pragma: no cover
                         integral[i] = float(np.trapz(rho*1E+3 * (eigen.ur ** 2 + eigen.uz ** 2), depth*1E+3))
@@ -1722,6 +1858,7 @@ class SurfaceWave1DAnalyzer:
             try:
                 eigen = ef(period, mode=0, wave="love")
                 try:
+                    # I0_L = integral rho(z) * uu(z)^2 dz.
                     integral[i] = float(np.trapezoid(rho*1E+3 * eigen.uu ** 2, depth*1E+3))
                 except AttributeError:  # pragma: no cover
                     integral[i] = float(np.trapz(rho*1E+3 * eigen.uu ** 2, depth*1E+3))

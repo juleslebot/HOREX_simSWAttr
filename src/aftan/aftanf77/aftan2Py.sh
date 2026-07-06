@@ -1,4 +1,4 @@
-#f2py -c aftanipg.f  aftanpg.f  driver.f  fmax.f  ftfilt.f  mspline.f  phtovel.f  pred_cur.f  taper.f  tapers.f  tgauss.f  trigger.f -m Aftan -I/projects/life9360/.local/fftw-3.3.4/include -L/projects/life9360/.local/fftw-3.3.4/lib
+#f2py -c aftanipg.f  aftanpg.f  driver.f  fmax.f  ftfilt.f  mspline.f  phtovel.f  pred_cur.f  taper.f  tapers.f  tgauss.f  trigger.f -m Aftan -I<fftw_include> -L<fftw_lib>
 
 #f2py -c aftanipg.f  driver.f  fmax.f  ftfilt.f  mspline.f  phtovel.f  pred_cur.f  taper.f  tapers.f  tgauss.f  trigger.f -m Aftan -lfftw3 --f77flags=-g -O -Wall -ffixed-line-length-none --fcompiler=gfortran
 #module unload intel
@@ -9,7 +9,7 @@
 
 f2py -c aftan.pyf aftanipg.f aftanpg.f fmax.f  ftfilt.f  mspline.f  phtovel.f  pred_cur.f  taper.f tapers.f  tgauss.f  trigger.f -lfftw3 --f77flags=-ffixed-line-length-none --fcompiler=gfortran
 # f2py -c aftan.pyf aftanipg.f aftanpg.f fmax.f ftfilt.f mspline.f phtovel.f pred_cur.f taper.f tapers.f tgauss.f trigger.f \
-#   -L/opt/homebrew/lib -I/opt/homebrew/include -lfftw3 \
+#   -L<fftw_lib> -I<fftw_include> -lfftw3 \
 #   --f77flags=-ffixed-line-length-none
 cp ./aftan.cpython-311-darwin.so ../aftan.so
 
@@ -18,4 +18,4 @@ cp ./aftan.cpython-311-darwin.so ../aftan.so
 
 #module load intel/intel-13.0.0 
 
-#cp pyaftan.so /projects/life9360/.local/lib
+#cp pyaftan.so <local_lib>

@@ -2,10 +2,19 @@
 set -euo pipefail
 
 # Initialize useful variables.
-ENV="${BUILD_1D_ENV:-ftan}"
 PYTHON="${PYTHON:-python}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PYTHON_SCRIPT="$SCRIPT_DIR/1_build_1d_simulation.py"
+export PYTHONPATH="$PROJECT_ROOT/src:${PYTHONPATH:-}"
+
+CONFIG_PATH="${HOREX_CONFIG:-$PROJECT_ROOT/config/horex_config.toml}"
+
+config_value() {
+    "$PYTHON" -m SWanalyz.config value "$1" --config "$CONFIG_PATH"
+}
+
+ENV="${BUILD_1D_ENV:-${HOREX_ENV:-}}"
 
 RUN_NAME=""
 REFX=""
@@ -15,6 +24,7 @@ NBT=""
 TMIN=""
 TMAX=""
 PER_SK=""
+RESAMPLE_DZ_KM=""
 SOURCE_ROOT=""
 OUTPUT_ROOT=""
 
@@ -27,15 +37,17 @@ Usage:
 Options:
   -n, --name RUN_NAME          SPECFEM run name.
   -x, --refx REFX              X index for reference site.
-  -y, --refy REFY              Y index for reference site. Python default: 0.
+  -y, --refy REFY              Y index for reference site. Default: config prediction.refy.
       --tlog                  Pass --tlog to the Python script.
-      --nbt NBT               Length of period vector. Python default: 50.
-      --tmin TMIN             Minimum period. Python default: 0.05.
-      --tmax TMAX             Maximum period. Python default: 5.
+      --nbt NBT               Length of period vector. Default: config prediction.nbt.
+      --tmin TMIN             Minimum period. Default: config prediction.tmin.
+      --tmax TMAX             Maximum period. Default: config prediction.tmax.
+      --resample_dz_km DZ     Vertical resampling step in km. Default: config prediction.resample_dz_km.
       --per_sk PERIOD         Period for sensitivity-kernel figure.
-      --source_root PATH      SPECFEM save directory. Python default: /Users/mantle8/run_specfem2d.
-      --output_root PATH      Directory for figures and netCDF. Python default: /Users/mantle8/run_specfem2d.
-  -e, --env ENV               Mamba environment. Default: $ENV.
+      --source_root PATH      SPECFEM save directory. Default: config paths.run_root.
+      --output_root PATH      Directory for figures and netCDF. Default: config paths.output_root.
+      --config PATH           Workflow TOML config. Default: HOREX_CONFIG or config/horex_config.toml.
+  -e, --env ENV               Mamba environment. Default: config environment.mamba_env.
   -h, --help                  Show this help.
 EOF
 }
@@ -93,6 +105,11 @@ while [[ $# -gt 0 ]]; do
             PER_SK="$2"
             shift 2
             ;;
+        --resample_dz_km|--resample-dz-km)
+            need_value "$1" "${2:-}"
+            RESAMPLE_DZ_KM="$2"
+            shift 2
+            ;;
         --source_root|--source-root)
             need_value "$1" "${2:-}"
             SOURCE_ROOT="$2"
@@ -101,6 +118,11 @@ while [[ $# -gt 0 ]]; do
         --output_root|--output-root)
             need_value "$1" "${2:-}"
             OUTPUT_ROOT="$2"
+            shift 2
+            ;;
+        --config)
+            need_value "$1" "${2:-}"
+            CONFIG_PATH="$2"
             shift 2
             ;;
         -e|--env)
@@ -144,6 +166,10 @@ if [[ -n "$NBT" ]]; then
 fi
 [[ -f "$PYTHON_SCRIPT" ]] || die "Python script not found: $PYTHON_SCRIPT"
 
+if [[ -z "$ENV" ]]; then
+    ENV="$(config_value environment.mamba_env)"
+fi
+
 # Activate mamba environment.
 command -v mamba >/dev/null 2>&1 || die "mamba command not found"
 eval "$(mamba shell hook --shell bash)"
@@ -155,7 +181,7 @@ echo "Successfully activated $ENV"
 command -v "$PYTHON" >/dev/null 2>&1 || die "Python command not found: $PYTHON"
 PYTHON_CMD="$(command -v "$PYTHON")"
 
-python_args=("$RUN_NAME" "$REFX")
+python_args=("$RUN_NAME" "$REFX" --config "$CONFIG_PATH")
 if [[ -n "$REFY" ]]; then
     python_args+=(--refy "$REFY")
 fi
@@ -173,6 +199,9 @@ if [[ -n "$TMAX" ]]; then
 fi
 if [[ -n "$PER_SK" ]]; then
     python_args+=(--per_sk "$PER_SK")
+fi
+if [[ -n "$RESAMPLE_DZ_KM" ]]; then
+    python_args+=(--resample_dz_km "$RESAMPLE_DZ_KM")
 fi
 if [[ -n "$SOURCE_ROOT" ]]; then
     python_args+=(--source_root "$SOURCE_ROOT")
