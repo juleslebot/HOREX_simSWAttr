@@ -30,7 +30,7 @@ mpifc = "mpif90"
 
 # Optional MPI include directory for SPECFEM2D configure.
 # Leave empty if your compiler wrappers already know where MPI headers are.
-mpi_include = ""
+mpi_include = "/opt/homebrew/opt/open-mpi/include"
 
 [prediction]
 refy = 0

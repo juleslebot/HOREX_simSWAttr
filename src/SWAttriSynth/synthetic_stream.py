@@ -20,6 +20,7 @@ from PIL import Image as PImage
 import fnmatch
 from scipy.interpolate import CubicSpline
 from scipy.integrate import cumulative_trapezoid as cumtrapz
+import xarray as xr
 
 from aftan import pyaftan as aftan
 from SWanalyz.config import get_path
@@ -33,8 +34,15 @@ class stream_synth(obs.Stream):
     run_name
         Name of the archived run under ``base_dir``.
     traces
-        Existing traces to wrap. This path is mainly used by ``select`` so the
-        copied stream keeps the same metadata.
+        Existing traces to wrap. If ``run_name`` is omitted, the object is
+        initialized in observed-only mode and does not read SPECFEM files.
+    station_positions
+        Optional table with station ``name``, ``network``, ``x`` and ``z``.
+        For observed data, ``x`` is the source-receiver coordinate in meters.
+        If omitted, positions are inferred from ``trace.stats.distance`` or
+        ``trace.stats.sac.dist``.
+    xsource, zsource
+        Source coordinates in meters for observed-only mode.
     component
         SPECFEM component glob, for example ``"*"`` or ``"CX*"``.
     base_dir
@@ -44,12 +52,45 @@ class stream_synth(obs.Stream):
 
     # INTERNAL USE ROUTINES
 
-    def __init__(self, run_name=None, traces=None, component="*", base_dir=None):
+    def __init__(
+        self,
+        run_name=None,
+        traces=None,
+        component="*",
+        base_dir=None,
+        station_positions=None,
+        xsource=0.0,
+        zsource=0.0,
+        source_f0=None,
+    ):
         self.component = None
-        if traces:
-            super().__init__(traces=traces)
-            pass
-        elif run_name:
+        if traces is not None:
+            if isinstance(traces, obs.Trace):
+                traces = obs.Stream([traces])
+            super().__init__()
+            self.RUN_NAME = run_name or "observed"
+            if run_name is not None:
+                base_dir = get_path("run_root") if base_dir is None else base_dir
+                self.base_dir = os.path.expanduser(os.path.join(str(base_dir), run_name))
+                self.output_dir = os.path.join(self.base_dir, "OUTPUT_FILES")
+                self.data_dir = os.path.join(self.base_dir, "DATA")
+            else:
+                self.base_dir = None
+                self.output_dir = None
+                self.data_dir = None
+            self.component = component
+            self.log = {}
+            self.params = {}
+            self.xsource = float(xsource)
+            self.zsource = float(zsource)
+            self.source_f0 = source_f0
+            self.source_params = {}
+            self.pos_sta = self._coerce_station_positions(station_positions, traces)
+            self._init_real_data(traces)
+            self._init_observed_properties()
+            return
+
+        if run_name:
             super().__init__()
             self.component = component
             pass
@@ -77,6 +118,105 @@ class stream_synth(obs.Stream):
         self._init_data()
         self._init_simulation_properties()
         # self.filter('lowpass',freq=self.simulation_frequency_validity,zerophase=True)
+
+    @staticmethod
+    def _trace_distance_m(trace):
+        distance = getattr(trace.stats, "distance", np.nan)
+        try:
+            distance = float(distance)
+        except (TypeError, ValueError):
+            distance = np.nan
+        if np.isfinite(distance):
+            return distance
+
+        shorthand_dist = getattr(trace.stats, "dist", np.nan)
+        try:
+            shorthand_dist = float(shorthand_dist)
+        except (TypeError, ValueError):
+            shorthand_dist = np.nan
+        if np.isfinite(shorthand_dist):
+            return shorthand_dist * 1000.0 if abs(shorthand_dist) < 1000.0 else shorthand_dist
+
+        sac = getattr(trace.stats, "sac", None)
+        if sac is not None:
+            try:
+                return float(sac.get("dist", np.nan)) * 1000.0
+            except AttributeError:
+                return float(getattr(sac, "dist", np.nan)) * 1000.0
+        return np.nan
+
+    def _coerce_station_positions(self, station_positions, traces):
+        if station_positions is not None:
+            pos = pd.DataFrame(station_positions).copy()
+            if "station" in pos.columns and "name" not in pos.columns:
+                pos = pos.rename(columns={"station": "name"})
+            if "network" not in pos.columns:
+                pos["network"] = ""
+            if "z" not in pos.columns:
+                pos["z"] = 0.0
+            required = {"name", "x", "z"}
+            missing = required.difference(pos.columns)
+            if missing:
+                raise ValueError(f"station_positions is missing columns: {sorted(missing)}")
+            return pos[["name", "network", "x", "z"]]
+
+        rows = []
+        for trace in traces:
+            distance = self._trace_distance_m(trace)
+            rows.append({
+                "name": getattr(trace.stats, "station", ""),
+                "network": getattr(trace.stats, "network", ""),
+                "x": self.xsource + distance if np.isfinite(distance) else np.nan,
+                "z": 0.0,
+            })
+        return pd.DataFrame(rows).drop_duplicates(subset=["name", "network"], keep="first")
+
+    def _distance_from_station_table(self, trace):
+        station = getattr(trace.stats, "station", "")
+        network = getattr(trace.stats, "network", "")
+        rows = self.pos_sta[(self.pos_sta.name == station) & (self.pos_sta.network == network)]
+        if rows.empty:
+            rows = self.pos_sta[self.pos_sta.name == station]
+        if rows.empty:
+            return np.nan
+        return float(rows.x.iloc[0]) - self.xsource
+
+    def _init_real_data(self, traces):
+        for trace in traces:
+            copied = trace.copy()
+            distance_m = self._trace_distance_m(copied)
+            if not np.isfinite(distance_m):
+                distance_m = self._distance_from_station_table(copied)
+            stats = copied.stats.copy()
+            stats["distance"] = distance_m
+            sac = {
+                'b': float(copied.times()[0]),
+                'e': float(copied.times()[-1]),
+                'dist': distance_m,
+            }
+            if np.isfinite(distance_m):
+                sac["dist"] = distance_m / 1000.0
+            stats["sac"] = sac
+            self.append(aftan.aftantrace(data=np.asarray(copied.data, dtype=np.float32), header=stats))
+
+    def _init_observed_properties(self):
+        self.source_t = np.array([])
+        self.source_h = np.array([])
+        self.source_z = np.array([])
+        self.fs_source = np.nan
+        self.simulation_dt = np.nan
+        self.simulation_nstep = 0
+        self.simulation_nproc = 0
+        self.simulation_maxvelocity = np.nan
+        self.simulation_min_s_velocity = np.nan
+        self.simulation_min_element_size = np.nan
+        self.min_grid_size = np.nan
+        self.max_grid_size = np.nan
+        self.simulation_frequency_validity = np.nan
+        self.CFL = np.nan
+        self.simulation_duration = np.nan
+        self.max_suggested_dt = np.nan
+        self.max_suggested_source_freq = np.nan
 
     def _parse_scalar(self, value):
         value = value.split('#', 1)[0].strip()
@@ -313,7 +453,8 @@ class stream_synth(obs.Stream):
     def _make_aftan(self,ind,**kwargs):
         tr = self[ind]
         tr.data = tr.data.astype(np.float32)
-        if (tr.stats.channel == 'CXZ') or (tr.stats.channel == 'Z'): piover4=2
+        channel = str(getattr(tr.stats, "channel", "")).upper()
+        if (channel == 'CXZ') or channel.endswith('Z'): piover4=2
         else : piover4=0
 
         tr.aftan(
@@ -354,11 +495,14 @@ class stream_synth(obs.Stream):
         
         return t_raw, raw_H, raw_Z, t_pmf, pmf_H, pmf_Z, H_hat, Z_hat, HoverV_hilb, f, H_tilde, Z_tilde, HoverV_fft
 
-    def compute_SW_attrs(self,ind_trX,ind_trZ,ds,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
+    def compute_SW_attrs(self,ind_trX,ind_trZ,ds=None,predV=None,vmin=2,vmax=3,tmin=.05,tmax=1.5,**kwargs):
         """Run AFTAN on one horizontal/vertical trace pair.
 
-        ``predV`` provides a predicted phase-velocity guide curve from the
-        1-D model, which helps AFTAN select the fundamental branch. The
+        ``predV`` can provide a phase-velocity guide curve, either directly or
+        through ``ds.c_ray`` from a 1-D prediction. This helps AFTAN select the
+        fundamental branch. For real data without a known model, leave ``ds``
+        and ``predV`` unset and constrain the measurement with ``vmin``,
+        ``vmax``, ``tmin`` and ``tmax`` instead. The
         ``vmin``/``vmax`` and ``tmin``/``tmax`` bounds should bracket the
         expected arrival window; too wide a window can lock onto noise, while
         too narrow a window can clip the real dispersive packet.
@@ -368,10 +512,17 @@ class stream_synth(obs.Stream):
         exactly the same periods, so the vertical amplitude is interpolated in a
         duplicate-safe way before division.
         """
-        predV = np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=ind_trX//2).values)).T
-        predV = predV[~np.isnan(predV[:,1]),:]
-        fpX = self._make_aftan(ind_trX,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
-        fpZ = self._make_aftan(ind_trZ,predV=predV,vmin=vmin,vmax=vmax,tmin=tmin,tmax=tmax,**kwargs)
+        if predV is None and ds is not None:
+            predV = np.vstack((ds.c_ray.periods.values,ds.c_ray.isel(x=ind_trX//2).values)).T
+            predV = predV[~np.isnan(predV[:,1]),:]
+        aftan_kwargs = dict(vmin=vmin, vmax=vmax, tmin=tmin, tmax=tmax, **kwargs)
+        if predV is not None:
+            predV = np.asarray(predV, dtype=float)
+            if predV.size:
+                aftan_kwargs["predV"] = predV
+
+        fpX = self._make_aftan(ind_trX,**aftan_kwargs)
+        fpZ = self._make_aftan(ind_trZ,**aftan_kwargs)
       
         perX = fpX.arr2_2[1, :fpX.nfout2_2]
         cX = fpX.arr2_2[3, :fpX.nfout2_2]
@@ -387,6 +538,97 @@ class stream_synth(obs.Stream):
         # _,interX,interZ = np.intersect1d(AX,AZ,return_indices=True)
         
         return {"perX":perX,"cX":cX,"UX":UX,"AX":AX,"perZ":perZ,"cZ":cZ,"UZ":UZ,"AZ":AZ,"ell":e}
+
+    @staticmethod
+    def _interp_to_periods(values, source_periods, target_periods):
+        source_periods, values = stream_synth._unique_period_values(source_periods, values)
+        out = np.full_like(target_periods, np.nan, dtype=float)
+        if source_periods.size == 1:
+            out[np.isclose(target_periods, source_periods[0], rtol=1e-8, atol=1e-12)] = values[0]
+        elif source_periods.size > 1:
+            out = np.interp(target_periods, source_periods, values, left=np.nan, right=np.nan)
+        return out
+
+    def _default_xz_pairs(self):
+        by_station = {}
+        for i, trace in enumerate(self):
+            key = (getattr(trace.stats, "network", ""), getattr(trace.stats, "station", ""))
+            by_station.setdefault(key, []).append((i, str(getattr(trace.stats, "channel", "")).upper()))
+
+        pairs = []
+        for traces in by_station.values():
+            z_candidates = [i for i, channel in traces if channel.endswith("Z")]
+            h_candidates = [i for i, channel in traces if not channel.endswith("Z")]
+            if z_candidates and h_candidates:
+                pairs.append((h_candidates[0], z_candidates[0]))
+
+        if pairs:
+            return pairs
+        if len(self) % 2 != 0:
+            raise ValueError("Could not infer X/Z pairs from channels and stream length is odd.")
+        return [(i, i + 1) for i in range(0, len(self), 2)]
+
+    def compute_observed_attrs(self, pairs=None, ref_pair=0, n_periods=50, **kwargs):
+        """Measure observed attributes without requiring SPECFEM or DISBA.
+
+        This is the real-data path. It runs AFTAN on X/Z pairs and returns an
+        xarray dataset containing apparent phase/group velocities, horizontal
+        and vertical amplitudes, relative amplification against ``ref_pair``,
+        and ellipticity. No local velocity inversion is attempted because no
+        structural reference model is available.
+        """
+        pairs = self._default_xz_pairs() if pairs is None else list(pairs)
+        attrs_list = [self.compute_SW_attrs(ind_x, ind_z, ds=None, **kwargs) for ind_x, ind_z in pairs]
+        finite_periods = [
+            np.asarray(attrs["perX"], dtype=float)[np.isfinite(attrs["perX"])]
+            for attrs in attrs_list
+            if np.any(np.isfinite(attrs["perX"]))
+        ]
+        if not finite_periods:
+            raise ValueError("No finite AFTAN periods were measured.")
+
+        finite_periods = np.concatenate(finite_periods)
+        periods = np.linspace(np.nanmin(finite_periods), np.nanmax(finite_periods), n_periods)
+        nx = len(pairs)
+        cphvel_app = np.full((nx, n_periods), np.nan)
+        grpvel_app = np.full((nx, n_periods), np.nan)
+        ampltX = np.full((nx, n_periods), np.nan)
+        ampltZ = np.full((nx, n_periods), np.nan)
+        ellipt = np.full((nx, n_periods), np.nan)
+        distances = np.array([self._trace_distance_m(self[ind_x]) for ind_x, _ in pairs], dtype=float)
+
+        for i, attrs in enumerate(attrs_list):
+            cphvel_app[i, :] = self._interp_to_periods(attrs["cX"], attrs["perX"], periods)
+            grpvel_app[i, :] = self._interp_to_periods(attrs["UX"], attrs["perX"], periods)
+            ampltX[i, :] = self._interp_to_periods(attrs["AX"], attrs["perX"], periods)
+            ampltZ[i, :] = self._interp_to_periods(attrs["AZ"], attrs["perZ"], periods)
+            ellipt[i, :] = self._interp_to_periods(attrs["ell"], attrs["perX"], periods)
+
+        refAX = ampltX[ref_pair, :]
+        refAZ = ampltZ[ref_pair, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ampliX = ampltX / refAX
+            ampliZ = ampltZ / refAZ
+
+        ds = xr.Dataset(
+            {
+                "c_ray_app": xr.DataArray(cphvel_app, {"x": distances, "periods": periods}, ("x", "periods")),
+                "U_ray_app": xr.DataArray(grpvel_app, {"x": distances, "periods": periods}, ("x", "periods")),
+                "S_ray_horz": xr.DataArray(ampltX, {"x": distances, "periods": periods}, ("x", "periods")),
+                "S_ray_vert": xr.DataArray(ampltZ, {"x": distances, "periods": periods}, ("x", "periods")),
+                "ampl_ray_h": xr.DataArray(ampliX, {"x": distances, "periods": periods}, ("x", "periods")),
+                "ampl_ray_v": xr.DataArray(ampliZ, {"x": distances, "periods": periods}, ("x", "periods")),
+                "ellip_ray": xr.DataArray(ellipt, {"x": distances, "periods": periods}, ("x", "periods")),
+            },
+            attrs={
+                "mode": "observed_only",
+                "ref_pair": ref_pair,
+                "xsource": self.xsource,
+                "note": "Apparent velocities only; no DISBA prediction or local velocity inversion was applied.",
+            },
+        )
+        self.xr_observed = ds
+        return ds
 
     @staticmethod
     def _unique_period_values(periods, values):
@@ -547,7 +789,16 @@ class stream_synth(obs.Stream):
                                        component.upper()):
                     continue
             traces.append(trace)
-        return self.__class__(traces=traces,run_name=self.RUN_NAME)
+        return self.__class__(
+            traces=traces,
+            run_name=self.RUN_NAME,
+            component=self.component or "*",
+            base_dir=None,
+            station_positions=self.pos_sta.copy(),
+            xsource=self.xsource,
+            zsource=self.zsource,
+            source_f0=self.source_f0,
+        )
 
 
     # PLOT ROUTINES

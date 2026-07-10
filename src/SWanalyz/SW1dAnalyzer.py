@@ -1073,18 +1073,18 @@ class Specfem2DSection:
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,4)
-        cm = ax.pcolormesh(ds.x,ds.periods,ds.U_lov.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.TR_horz.data.T,cmap='bwr')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
-        fig.colorbar(cm, pad=0.1, label='U Love (km/s)')
+        fig.colorbar(cm, pad=0.1, label='Amplification (horizontal)')
         ax.set_ylabel('Periods (s)')
         ax.set_xlabel('Horizontal coord (m)')
 
         ax = fig.add_subplot(4,2,5)
-        cm = ax.pcolormesh(ds.x,ds.periods,ds.U_ray.data.T,cmap='plasma')
+        cm = ax.pcolormesh(ds.x,ds.periods,ds.TR_vert.data.T,cmap='bwr')
         plt.gca().invert_yaxis()
         ax.set_yscale('log')
-        fig.colorbar(cm, pad=0.1, label='U rayleigh (km/s)')
+        fig.colorbar(cm, pad=0.1, label='Amplification (vertical)')
         ax.set_ylabel('Periods (s)')
         ax.set_xlabel('Horizontal coord (m)')
 

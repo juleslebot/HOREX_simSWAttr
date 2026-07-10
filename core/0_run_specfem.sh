@@ -22,6 +22,10 @@ config_path() {
 ENV_NAME="${SPECFEM_ENV:-${HOREX_ENV:-$(config_value environment.mamba_env)}}"
 SPECFEM_DIRECTORY="${SPECFEM_DIRECTORY:-$(config_path paths.specfem2d_root)}"
 SAVE_DIRECTORY="${SAVE_DIRECTORY:-$(config_path paths.run_root)}"
+CC_BIN="${CC:-$(config_value build.cc)}"
+FC_BIN="${FC:-$(config_value build.fc)}"
+MPIFC_BIN="${MPIFC:-$(config_value build.mpifc)}"
+MPI_INC="${MPI_INC:-$(config_path build.mpi_include)}"
 NB_CPU=1
 
 RUN_NAME=""
@@ -131,14 +135,11 @@ fi
 if [[ -n "$ENV_NAME" ]]; then
     need_command mamba
     eval "$(mamba shell hook --shell bash)"
+    set +u
     mamba activate "$ENV_NAME"
+    set -u
     echo "Activated mamba environment: $ENV_NAME"
 fi
-
-CC_BIN="${CC:-$(config_value build.cc)}"
-FC_BIN="${FC:-$(config_value build.fc)}"
-MPIFC_BIN="${MPIFC:-$(config_value build.mpifc)}"
-MPI_INC="${MPI_INC:-$(config_path build.mpi_include)}"
 
 need_command "$CC_BIN"
 need_command "$FC_BIN"
@@ -164,16 +165,17 @@ if [[ -n "$MESH" ]]; then
     stage_mesh "$MESH"
 fi
 
-configure_args=()
-if (( NB_CPU > 1 )); then
-    configure_args+=(--with-mpi)
-fi
 configure_env=("CC=$CC_BIN" "FC=$FC_BIN" "MPIFC=$MPIFC_BIN")
 if [[ -n "$MPI_INC" ]]; then
     configure_env+=("MPI_INC=$MPI_INC")
 fi
 
-./configure "${configure_args[@]}" "${configure_env[@]}"
+if (( NB_CPU > 1 )); then
+    env "${configure_env[@]}" ./configure --with-mpi
+else
+    env "${configure_env[@]}" ./configure
+fi
+
 make clean
 make -j2 all
 
